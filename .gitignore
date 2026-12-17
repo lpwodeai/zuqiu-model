@@ -23,7 +23,12 @@ backups/
 *.bak
 *.bak_*
 output/
-reports/
+# C-20261217-030: reports/ 改为白名单——只入仓 .md 纯文本报告（382 个 / 3.37 MB），
+# 其余（.json 125.4 MB、.csv 5.5 MB、.js 4.2 MB、.jsonl 等）继续排除，避免仓库膨胀。
+# 语法要点：先整体忽略，再 re-include 中间目录，最后 re-include .md。
+reports/**
+!reports/**/
+!reports/**/*.md
 mlruns/
 assets/
 release_v2.0.zip
