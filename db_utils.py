@@ -217,6 +217,7 @@ def connect(backend: Optional[str] = None, db_path: Optional[Path] = None):
         conn = sqlite3.connect(str(db_path or DB_PATH))
         conn.row_factory = sqlite3.Row  # 与 PG 端一致, 返回支持键访问的行
         conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")  # FK 硬约束：孤儿 match_id 写入会被拦截
         return conn
     if chosen == "pg":
         sys_dir = PROJECT_ROOT / "pylibs"

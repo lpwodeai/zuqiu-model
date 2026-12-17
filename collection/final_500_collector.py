@@ -428,10 +428,17 @@ def _fm_index(conn):
 
 
 def resolve_sofa_mid(conn, date, home_en, away_en, window=2):
-    """±window 天窗口内按队名唯一反查 SofaScore 权威 mid。
+    """±window 天窗口内按队名唯一反查 SofaScore 权威 mid + 权威日期。
 
-    命中 -> mid（日期/全名全部采用注册口径，消除 500 赛程的日期漂移与短名）；
+    命中 -> (mid, authoritative_date)
+      - mid: fbref_match_mapping.odds_match_id（原样返回，可能带脏前缀）
+      - authoritative_date: 直接取 fbref_match_mapping.match_date 列（权威口径，不受前缀污染）
     无连接 / 索引空 / 零或多个候选 -> None（调用方退回映射拼接）。
+
+    改动历史（C-190 热修）：原实现只返回 mid 字符串，调用方从 mid 前缀 split 日期，
+    遇到 fbref_match_mapping.odds_match_id 前缀脏时（如 2026-11-09 vs match_date 2026-11-07）
+    会把脏日期传播到 odds500_match.match_date。改为同时返回索引键 d（权威 match_date），
+    调用方不再从 mid split 日期。脏 mid 行挂 C-190 统一修键。
     """
     if conn is None:
         return None
@@ -451,23 +458,35 @@ def resolve_sofa_mid(conn, date, home_en, away_en, window=2):
         for mid, ch, ca in idx.get(d, []):
             if ch and ca and (ch in want_h or want_h in ch) \
                     and (ca in want_a or want_a in ca):
-                hits.append(mid)
-    uniq = set(hits)
-    return hits[0] if len(uniq) == 1 else None
+                hits.append((mid, d))
+    uniq_mids = {h[0] for h in hits}
+    if len(uniq_mids) == 1:
+        return hits[0]
+    return None
 
 
 def build_match_id(conn, item):
-    """赛程 item -> (match_id, date, home_en, away_en)：先映射再反查权威事件。"""
+    """赛程 item -> (match_id, date, home_en, away_en)：先映射再反查权威事件。
+
+    C-190 写入侧生根：resolve_sofa_mid 返回 (mid, authoritative_date)，
+    key 与 date 统一用 authoritative_date（fbref_match_mapping.match_date 列）
+    重建，不再原样返回 mid（mid 前缀可能是改期对账遗留的脏日期）。
+    """
     hraw = (item.get("hname") or "").strip()
     graw = (item.get("gname") or "").strip()
     home_en, away_en = _norm_team(hraw), _norm_team(graw)
     stime = (item.get("stime") or " ").strip()
-    date = stime.partition(" ")[0]
-    resolved = resolve_sofa_mid(conn, date, home_en, away_en)
+    # C-20261204-002：match_id 仍用 authoritative_date（保持 SofaScore 键不变，避免 key surgery），
+    # 但 odds500_match.match_date 必须用 500 stime 的开球日——此前返回 date_auth，
+    # 导致 match_date 被 SofaScore 口径覆盖，与 live 页/getmatch 接口不一致。
+    odds_date = stime.partition(" ")[0]
+    resolved = resolve_sofa_mid(conn, odds_date, home_en, away_en)
     if resolved:
-        date, home_en, away_en = resolved.split("_", 2)
-        return resolved, date, home_en, away_en
-    return f"{date}_{home_en}_{away_en}", date, home_en, away_en
+        mid_sofa, date_auth = resolved
+        # 队名从 mid split（保持原有行为），key 用 authoritative_date
+        _discard_prefix, home_en, away_en = mid_sofa.split("_", 2)
+        return f"{date_auth}_{home_en}_{away_en}", odds_date, home_en, away_en
+    return f"{odds_date}_{home_en}_{away_en}", odds_date, home_en, away_en
 
 
 def _td_text(tr, idx):
@@ -630,8 +649,31 @@ def parse_ouzhi(soup):
 
 
 def parse_stat(soup):
-    """解析技术统计页 -> 危险进攻/进攻次数等指标。"""
+    """解析技术统计页 -> 危险进攻/进攻次数等指标。
+
+    C-20261203-001：500.com 技术统计页已改版（2026-10 起），旧容器 div.team-statis 消失，
+    新结构为 div.stat-rebuild-stats-row[data-stat] + span.stat-rebuild-stats-label/value。
+    旧解析对改版页恒返回空 —— 这是 odds500_stat 自 10-17 起断供的真实原因（Cookie 本身有效）。
+    新结构优先，旧结构保留回退。
+    """
     out = {}
+    rows = soup.select("div.stat-rebuild-stats-row")
+    if rows:
+        for row in rows:
+            label_el = row.select_one(".stat-rebuild-stats-label")
+            if label_el is None:
+                continue
+            metric = label_el.get_text(strip=True)
+            if metric not in STAT_METRICS:
+                continue
+            vals = [v.get_text(strip=True) for v in row.select(".stat-rebuild-stats-value")]
+            if len(vals) >= 2:
+                prefix = STAT_METRICS[metric]
+                out[f"home_{prefix}"] = vals[0]
+                out[f"away_{prefix}"] = vals[1]
+        if out:
+            return out
+
     container = soup.select_one("div.team-statis")
     if container is None:
         return out
@@ -852,14 +894,22 @@ def write_stat(conn, fid, match_id, parsed):
 # ----------------------------------------------------------------------
 # 单个 match 的采集
 # ----------------------------------------------------------------------
-def is_already_collected(conn, fid, match_id, is_finished, pages):
+def is_already_collected(conn, fid, match_id, is_finished, pages, stime=None):
     """判断该场是否已完整采集，用于断点续采跳过（避免重跑全量）。"""
     if conn is None:
         return False
     cur = conn.cursor()
-    cur.execute("SELECT 1 FROM odds500_match WHERE fid=? LIMIT 1", (fid,))
-    if not cur.fetchone():
+    cur.execute("SELECT match_date, match_time FROM odds500_match WHERE fid=? LIMIT 1", (fid,))
+    row = cur.fetchone()
+    if not row:
         return False
+    # C-20261204-002：赛程定档/改期后 500 会更新 stime，旧逻辑只看「行是否存在」，
+    # 导致赛季初的暂定时间永久固化（整轮同一时间的根因，实测意甲/西甲/法甲全轮错）。
+    # 时间不一致 → 必须重采（INSERT OR REPLACE 覆盖 date/time）。
+    if stime:
+        _p = stime.strip().partition(" ")
+        if (row[0] or "") != _p[0] or (row[1] or "") != _p[2]:
+            return False
     if "touzhu" in pages:
         cur.execute("SELECT 1 FROM odds500_betting WHERE match_id=? LIMIT 1", (match_id,))
         if not cur.fetchone():
@@ -1141,7 +1191,8 @@ def main():
                     _away_cn = (item.get("gname") or "").strip()
                     _mid = build_match_id(conn, item)[0]
                     _finished = (item.get("status") == 5)
-                    if is_already_collected(conn, item["fid"], _mid, _finished, pages):
+                    if is_already_collected(conn, item["fid"], _mid, _finished, pages,
+                                            stime=item.get("stime")):
                         print(f"  [{item['fid']}] {_home_cn} vs {_away_cn} skip（已采集）")
                         continue
                 result = collect_match(client, conn, item, season, league, pages)

@@ -45,12 +45,12 @@ const MODEL_FILES = {
   },
   // C-20261011-045: 补齐校准头与 λ 头热重载（Node 实际消费 calibration.json 与 lambda_model_export.js）
   xgbCalibration: {
-    path: path.join(__dirname, '../../assets/xgb_calibration.json'),
+    path: path.join(__dirname, '../../assets/xgboost_calibration.json'),
     pattern: null,
     type: 'json'
   },
   lgbCalibration: {
-    path: path.join(__dirname, '../../assets/lgb_calibration.json'),
+    path: path.join(__dirname, '../../assets/lightgbm_calibration.json'),
     pattern: null,
     type: 'json'
   },
@@ -78,6 +78,57 @@ class ModelHotReloader {
     };
   }
 
+  /**
+   * [C-20261026-216] 启用前门禁：Node 休眠栈资产新鲜度自检（只读，永不阻断）。
+   * 背景：Node Web 层资产整栈停在 2026-08-12~09-18（休眠快照，非单文件漏更）；
+   * serving 现行代际以 assets/selected_features_*.pkl 最新一个为准。
+   * 风险：一键启用 Web UI 时会静默使用旧特征清单 / 旧权重出预测。
+   * 处置：只告警、不改数据（重导出属数据变更，须人工执行）。
+   */
+  checkAssetFreshness() {
+    try {
+      const assetsDir = path.join(__dirname, '../../assets');
+      let baseMtime = 0;
+      let baseName = null;
+      for (const f of fs.readdirSync(assetsDir)) {
+        if (/^selected_features_.*\.pkl$/.test(f)) {
+          const m = fs.statSync(path.join(assetsDir, f)).mtimeMs;
+          if (m > baseMtime) { baseMtime = m; baseName = f; }
+        }
+      }
+      if (!baseMtime) return null;
+
+      const targets = Object.entries(MODEL_FILES).map(([k, c]) => [k, c.path]);
+      targets.push(['featureBridge', path.join(assetsDir, 'feature_bridge.json')]);
+
+      const stale = [];
+      for (const [key, p] of targets) {
+        if (!fs.existsSync(p)) continue;
+        const m = fs.statSync(p).mtimeMs;
+        if (m < baseMtime) {
+          stale.push({ key, file: path.basename(p), days: Math.round((baseMtime - m) / 86400000) });
+        }
+      }
+      if (!stale.length) return { ok: true, base: baseName };
+
+      stale.sort((a, b) => b.days - a.days);
+      const summary = `${stale.length}/${targets.length} 个 Node 资产早于 serving 代际 ${baseName}`
+        + `（最早滞后 ${stale[0].days} 天：${stale[0].file}）`;
+      console.warn(
+        `\n[asset-freshness] ⚠️ Node 资产层落后于 serving 代际 —— ${summary}`
+        + `\n[asset-freshness] 若要用 Web UI 出预测，须先人工更新资产（不在自动流程内）：`
+        + `\n  python scripts/export_models_to_js.py                    # xgb/lgb/scaler/stacking_weights`
+        + `\n  python scripts/build_feature_bridge.py --export          # feature_bridge.json`
+        + `\n[asset-freshness] 明细: ${stale.map(s => `${s.file}(-${s.days}d)`).join(', ')}`
+      );
+      logger.warn('asset-freshness', summary, { base: baseName, stale });
+      return { ok: false, base: baseName, stale };
+    } catch (err) {
+      console.warn('[asset-freshness] 自检失败（不阻断）:', err.message);
+      return null;
+    }
+  }
+
   startWatching() {
     if (this.isWatching) {
       logger.info('hot-reload', '文件监控已在运行中');
@@ -85,6 +136,9 @@ class ModelHotReloader {
     }
 
     this.isWatching = true;
+
+    // [C-20261026-216] 启用前门禁：激活即自检，只告警不阻断
+    this.checkAssetFreshness();
 
     for (const [key, config] of Object.entries(MODEL_FILES)) {
       if (fs.existsSync(config.path)) {

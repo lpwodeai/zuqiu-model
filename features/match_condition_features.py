@@ -107,6 +107,47 @@ class MatchConditionFeatures:
 
     # ==================== 伤病因子（基于 SofaScore 球员数据） ====================
 
+    def _team_en_variants(self, conn: Any, team_cn: str) -> List[str]:
+        """中文队名 → match_player_stats.team 的英文名变体。
+
+        `match_player_stats.team` 存的是 fbref/sofa 英文队名，而调用方传中文名；
+        team_mapping 提供 EN→CN 映射，这里按 standard_name 反查全部 original_name。
+
+        C-20261105-014：odds500_match 用的是中文别名（「曼彻斯特城」），而 team_mapping
+        的 standard_name 可能是另一写法（「曼城」）——直接查会空，伤病因子静默回落 1.0。
+        故一级查不到时按「中文别名 → odds500_match 英文名 → 该英文名对应的规范中文名 →
+        全部 EN 变体」回退；original_name 有 UNIQUE 约束，补映射行会撞车，故在读取侧解析。
+        """
+        rows = conn.execute(
+            "SELECT original_name FROM team_mapping WHERE standard_name=?", (team_cn,)
+        ).fetchall()
+        names = [r[0] for r in rows if r[0]]
+        if names:
+            return names
+        try:
+            en_rows = conn.execute(
+                "SELECT DISTINCT home_team_en FROM odds500_match WHERE home_team_cn=? "
+                "UNION SELECT DISTINCT away_team_en FROM odds500_match WHERE away_team_cn=?",
+                (team_cn, team_cn),
+            ).fetchall()
+        except Exception:
+            return [team_cn]
+        en_names = [r[0] for r in en_rows if r[0]]
+        if not en_names:
+            return [team_cn]
+        ph = ",".join("?" for _ in en_names)
+        canon = conn.execute(
+            f"SELECT DISTINCT standard_name FROM team_mapping WHERE original_name IN ({ph})",
+            en_names,
+        ).fetchall()
+        out = list(en_names)
+        for (cn2,) in canon:
+            if cn2 and cn2 != team_cn:
+                out += [r[0] for r in conn.execute(
+                    "SELECT original_name FROM team_mapping WHERE standard_name=?", (cn2,)
+                ).fetchall() if r[0]]
+        return list(dict.fromkeys(out))
+
     def calc_injury_factor(
         self,
         home_team: str,
@@ -149,19 +190,23 @@ class MatchConditionFeatures:
 
         for team_name, prefix in [(home_team, "home"), (away_team, "away")]:
             try:
+                # C-20261105-008: match_player_stats 的列名是 team（英文），且无 match_date 列
+                # → 用 team_mapping 反查英文变体 + 用 match_id 前缀日期比较
+                en_names = self._team_en_variants(conn, team_name)
+                ph = ",".join("?" for _ in en_names)
                 # 步骤1: 查询该队近 N+1 场比赛的出场球员
-                query = """
+                query = f"""
                 SELECT player_name, position, 
                        COUNT(*) as appearances,
                        AVG(rating) as avg_rating,
                        AVG(expected_goals) as avg_xg
                 FROM match_player_stats
-                WHERE team_name = ? AND match_date < ?
+                WHERE team IN ({ph}) AND substr(match_id, 1, 10) < ?
                 GROUP BY player_name
                 ORDER BY appearances DESC
                 LIMIT 20
                 """
-                rows = conn.execute(query, (team_name, match_date)).fetchall()
+                rows = conn.execute(query, (*en_names, match_date)).fetchall()
 
                 if not rows:
                     continue
@@ -185,18 +230,21 @@ class MatchConditionFeatures:
                         core_players.append(player_info)
 
                 # 步骤3: 检查最新一场比赛，核心球员是否缺阵
-                latest_match_query = """
-                SELECT DISTINCT player_name FROM match_player_stats
-                WHERE team_name = ? AND match_date < ?
-                ORDER BY match_date DESC
-                LIMIT 11
-                """
-                latest_players = set(
-                    r[0]
-                    for r in conn.execute(
-                        latest_match_query, (team_name, match_date)
-                    ).fetchall()
-                )
+                latest = conn.execute(
+                    f"""SELECT match_id FROM match_player_stats
+                    WHERE team IN ({ph}) AND substr(match_id, 1, 10) < ?
+                    ORDER BY substr(match_id, 1, 10) DESC LIMIT 1""",
+                    (*en_names, match_date),
+                ).fetchone()
+                latest_players = set()
+                if latest:
+                    latest_players = set(
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT DISTINCT player_name FROM match_player_stats WHERE match_id=?",
+                            (latest[0],),
+                        ).fetchall()
+                    )
 
                 # 核心球员缺阵数
                 core_missing = [

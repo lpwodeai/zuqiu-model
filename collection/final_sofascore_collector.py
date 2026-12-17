@@ -72,6 +72,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # 项目根目录（collection 的上一级，即 五大联赛专属模型/五大联赛专属模型）
 MODEL_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(MODEL_PROJECT_ROOT / "scripts"))
+from season_scope import current_season  # noqa: E402  赛季 SSOT（C-20261024-207）
 DB_PATH = MODEL_PROJECT_ROOT / "data" / "odds.db"
 LOG_DIR = MODEL_PROJECT_ROOT / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -474,7 +476,8 @@ class SofaScoreClient:
             self._pw_browser = self._pw.chromium.connect_over_cdp("http://127.0.0.1:9222")
             self._pw_context = self._pw_browser.contexts[0]
             page = next((p for p in self._pw_context.pages
-                         if "sofascore.com" in p.url), None)
+                         if "www.sofascore.com" in p.url and "captcha" not in p.url
+                         and "/api/" not in p.url), None)
             if page is None:
                 page = (self._pw_context.pages[0] if self._pw_context.pages
                         else self._pw_context.new_page())
@@ -1673,6 +1676,134 @@ def write_missing_players_to_db(cursor: sqlite3.Cursor, odds_match_id: str,
     return written
 
 
+# ============================================================
+# C-20261105-007：官方改期（未开赛）键身份重建 —— 引用迁移清单
+# ============================================================
+# 格式: (表名, 引用键列, 需同步的日期列或 None)
+# 改期未开赛 → 键 = 新权威日，旧键的全部引用同步迁移（否则 match_id 前缀与
+# match_date 列长期不一致，即 C-190 定义的脏键）。
+_KEY_REFS: List[Tuple[str, str, Optional[str]]] = [
+    ("matches", "match_id", "match_date"),
+    ("matches_archive", "match_id", "match_date"),
+    ("model_predictions", "match_id", None),
+    ("features", "match_id", None),
+    ("wdl_history", "match_id", None),
+    ("score_history", "match_id", None),
+    ("total_goals_history", "match_id", None),
+    ("handicap_history", "match_id", None),
+    ("odds_grid_snapshot", "match_id", None),
+    ("prematch_data_quality", "match_id", "match_date"),
+    ("post_match_review", "match_id", "match_date"),
+    ("result_score_source", "match_id", None),
+    ("error_cases", "match_id", "match_date"),
+    ("ab_test_log", "match_id", None),
+    ("understat_match_team_stats", "match_id", None),
+    ("understat_player_xg", "match_id", None),
+    ("understat_shots", "match_id", None),
+    ("xgscore_match_stats", "match_id", "match_date"),
+    ("sofascore_post_match_cache", "match_id", None),
+    ("odds500_match", "match_id", "match_date"),
+    ("odds500_betting", "match_id", None),
+    ("odds500_ouzhi_summary", "match_id", None),
+    ("odds500_ouzhi_company", "match_id", None),
+    ("odds500_stat", "match_id", None),
+    ("match_predicted_lineups", "match_id", None),
+    ("match_mapping", "odds_match_id", "match_date"),
+]
+
+# 未开赛场次改期时「触场即失效」的赛前数据：阵容/单场统计/伤停名单只在原定开赛
+# 窗口有效，改期后必须由本次采集重写，不能随键迁移（否则旧首发/旧伤停会挂在
+# 新日期上，形成"键已归位、值仍是上一场"的隐性污染）。
+_VOID_REFS: Tuple[Tuple[str, str], ...] = (
+    ("match_lineups", "match_id"),
+    ("match_player_stats", "match_id"),
+    ("match_missing_players", "match_id"),
+)
+
+
+def _match_has_history(cursor: sqlite3.Cursor, match_id: str,
+                       parsed_event: Dict[str, Any]) -> bool:
+    """旧键场次是否已有赛果/弃赛历史（有 → 键是该场历史身份，不可迁移）。
+
+    判据三项任一成立：
+      1. 本次拉取到的 Sofa 事件带比分（已赛）；
+      2. matches.actual_score 非空（含「无效场次」等弃赛标记）；
+      3. 旧键下存在 minutes_played > 0 的球员统计（已实际开球）。
+    """
+    if parsed_event.get("home_score") is not None:
+        return True
+    row = cursor.execute(
+        "SELECT actual_score FROM matches WHERE match_id=?", (match_id,)).fetchone()
+    if row and str(row[0] or "").strip():
+        return True
+    played = cursor.execute(
+        "SELECT COUNT(*) FROM match_player_stats "
+        "WHERE match_id=? AND COALESCE(minutes_played, 0) > 0", (match_id,)).fetchone()[0]
+    return played > 0
+
+
+def _migrate_match_key(conn: sqlite3.Connection, old_mid: str, new_mid: str,
+                       new_date: str) -> Tuple[int, int]:
+    """未开赛场次改期：把旧键的全部引用迁到新键，并同步日期列。
+
+    与 C-190 键手术同款纪律：新键已有同业务行 → 删旧保新（按表内 UNIQUE
+    索引的业务列判定），再迁移剩余行，避免 UNIQUE 冲突与旧键残留。
+    `_VOID_REFS`（阵容/单场统计/伤停）不迁移而是删除：它们是原定开赛窗口的
+    临场数据，改期后由本次采集重写，迁移会把旧首发/旧伤停挂到新日期上。
+    命令走调用方的连接，失败由 write_match_to_db 的统一 except 回滚。
+
+    Returns:
+        (moved, deleted): 迁移行数 / 清空的失效赛前行数
+    """
+    deleted = 0
+    for table, key_col in _VOID_REFS:
+        try:
+            cols = {r[1] for r in conn.execute('PRAGMA table_info("%s")' % table)}
+        except sqlite3.OperationalError:
+            continue
+        if key_col in cols:
+            deleted += conn.execute(
+                'DELETE FROM "%s" WHERE "%s"=?' % (table, key_col), (old_mid,)
+            ).rowcount or 0
+    moved = 0
+    for table, key_col, date_col in _KEY_REFS:
+        try:
+            cols = {r[1] for r in conn.execute('PRAGMA table_info("%s")' % table)}
+        except sqlite3.OperationalError:
+            continue  # 表不在该库（精简库/历史库）
+        if key_col not in cols:
+            continue
+        idx_rows = list(conn.execute('PRAGMA index_list("%s")' % table))
+        for idx in idx_rows:
+            if not idx[2]:  # 仅 UNIQUE 索引可能冲突
+                continue
+            icols = [r[2] for r in conn.execute("PRAGMA index_info('%s')" % idx[1])]
+            if key_col not in icols:
+                continue
+            others = [c for c in icols if c != key_col]
+            cond = "".join(
+                ' AND n."%s"=o."%s"' % (c, c) for c in others
+            )
+            sql = (
+                'DELETE FROM "%s" WHERE rowid IN ('
+                'SELECT o.rowid FROM "%s" o WHERE o."%s"=? AND EXISTS ('
+                'SELECT 1 FROM "%s" n WHERE n."%s"=?%s))'
+                % (table, table, key_col, table, key_col, cond)
+            )
+            conn.execute(sql, (old_mid, new_mid))
+        cur = conn.execute(
+            'UPDATE "%s" SET "%s"=? WHERE "%s"=?' % (table, key_col, key_col),
+            (new_mid, old_mid),
+        )
+        moved += cur.rowcount or 0
+        if date_col and date_col in cols:
+            conn.execute(
+                'UPDATE "%s" SET "%s"=? WHERE "%s"=?' % (table, date_col, key_col),
+                (new_date, new_mid),
+            )
+    return moved, deleted
+
+
 def write_match_to_db(conn: sqlite3.Connection, parsed_event: Dict[str, Any],
                       team_stats: Dict[str, Dict[str, Any]],
                       lineups: Dict[str, Any],
@@ -1725,11 +1856,16 @@ def write_match_to_db(conn: sqlite3.Connection, parsed_event: Dict[str, Any],
         counts["mapping"] = cursor.rowcount if cursor.rowcount > 0 else 0
         logger.debug(f"[event {event_id}] 写入 fbref_match_mapping: rowcount={counts['mapping']}")
 
-        # C-20261013-062 官方改期对账：INSERT OR IGNORE 不更新既有行，赛程改点后
-        # mapping.match_date 永久陈旧（案例：埃尔切 vs 塞尔塔 官方由周一 14:00 提前至
-        # 周日 14:00（西班牙），北京日 10-12→10-11，复盘 --date 批量扫漏场）。
+        # 官方改期对账（C-20261013-062 修订版 C-20261105-007）：INSERT OR IGNORE
+        # 不更新既有行，赛程改点后 mapping.match_date 永久陈旧（案例：埃尔切 vs 塞尔塔
+        # 官方由周一 14:00 提前至周日 14:00，北京日 10-12→10-11，复盘 --date 扫漏场）。
         # 权威日期 = startTimestamp 的北京日（parse_event_basics 已统一 CN_TZ）。
-        # 只改 match_date；odds_match_id/match_id 保留旧值作历史标识，避免跨表 join 断裂。
+        #
+        # 旧策略「只改 match_date、保留旧键作历史标识」会让键前缀与 match_date 列
+        # 永久不一致 → 每遇官方改期就再生一行脏键（C-190 手术期间 Rayo-Athletic
+        # 当场再生即实锤）。新策略条件化：
+        #   · 未开赛  → 键 = 新权威日，旧键引用整体迁移（同 C-190 键手术纪律）
+        #   · 已赛/弃赛 → 键是该场历史身份，保留不动（不迁移、不改映射日期）
         cursor.execute(
             "SELECT match_date, odds_match_id FROM fbref_match_mapping "
             "WHERE fbref_match_id=?",
@@ -1738,21 +1874,42 @@ def write_match_to_db(conn: sqlite3.Connection, parsed_event: Dict[str, Any],
         existing_map = cursor.fetchone()
         if existing_map and existing_map[0] != parsed_event["match_date"]:
             old_date, old_odds_mid = existing_map
-            cursor.execute(
-                "UPDATE fbref_match_mapping SET match_date=? WHERE fbref_match_id=?",
-                (parsed_event["match_date"], event_id),
-            )
-            upd = cursor.execute(
-                "UPDATE matches SET match_date=? WHERE match_id=? AND match_date<>?",
-                (parsed_event["match_date"], old_odds_mid, parsed_event["match_date"]),
-            )
-            logger.warning(
-                f"[event {event_id}] 官方改期对账: {old_date} -> "
-                f"{parsed_event['match_date']} "
-                f"({parsed_event['home_team']} vs {parsed_event['away_team']})；"
-                f"mapping 已更新、matches 同步 {upd.rowcount} 行；"
-                f"odds_match_id/match_id 保留旧值作历史标识"
-            )
+            new_date = parsed_event["match_date"]
+            vs = f"{parsed_event['home_team']} vs {parsed_event['away_team']}"
+            if _match_has_history(cursor, old_odds_mid, parsed_event):
+                # 已赛/弃赛：键是该场历史身份。后续阵容/统计写入必须沿用旧键，
+                # 否则会按新日期建出一个 fbref 映射里不存在的孤儿键
+                # （C-20261105-010 合成注入测试实锤）。
+                odds_match_id = old_odds_mid
+                logger.warning(
+                    f"[event {event_id}] 官方改期（已赛/弃赛历史场次）: {old_date} -> "
+                    f"{new_date} ({vs})；键 {old_odds_mid} 为历史身份，保留不动"
+                )
+            else:
+                new_key = build_odds_match_id(
+                    new_date, parsed_event["home_team"], parsed_event["away_team"])
+                if new_key != old_odds_mid:
+                    moved, voided = _migrate_match_key(
+                        conn, old_odds_mid, new_key, new_date)
+                    cursor.execute(
+                        "UPDATE fbref_match_mapping SET odds_match_id=?, match_date=? "
+                        "WHERE fbref_match_id=?",
+                        (new_key, new_date, event_id),
+                    )
+                    logger.warning(
+                        f"[event {event_id}] 官方改期（未开赛）: {old_date} -> {new_date} "
+                        f"({vs})；键重建 {old_odds_mid} -> {new_key}，"
+                        f"迁移引用 {moved} 行、清空失效赛前数据 {voided} 行"
+                    )
+                else:
+                    cursor.execute(
+                        "UPDATE fbref_match_mapping SET match_date=? WHERE fbref_match_id=?",
+                        (new_date, event_id),
+                    )
+                    logger.warning(
+                        f"[event {event_id}] 官方改期: {old_date} -> {new_date} ({vs})；"
+                        f"键保持不变，映射日期已同步"
+                    )
 
         # ---------- 2/3. match_lineups + match_player_stats ----------
         # 先按 incidents 的 substitutions 建索引: (side, player_name) -> (sub_in_time, sub_out_time, injury)
@@ -1793,6 +1950,16 @@ def write_match_to_db(conn: sqlite3.Connection, parsed_event: Dict[str, Any],
                     r += 1
                 card_index[key] = (y, r)
 
+        # C-20261105-027：未开赛不得写入出场数据（minutes>0 = 伪历史）
+        # 根因：弃赛/改期事件（Sofa 复用同一 event）在重赛日期前仍返回旧赛季
+        # 快照，写入侧按权威日建键 → 未来场次出现"已出场"。此处按北京日
+        # 判定未来场次，跳过任何 minutes>0 的行；probable lineups（0 分钟）照常写。
+        today_cn = datetime.now(CN_TZ).strftime("%Y-%m-%d")
+        raw_date = parsed_event.get("match_date") or ""
+        is_future_event = bool(raw_date) and raw_date > today_cn
+        if is_future_event:
+            logger.info(f"[event {event_id}] 未来场次 {raw_date} > {today_cn}：跳过 minutes>0 的出场数据")
+
         for side in ("home", "away"):
             side_data = lineups.get(side, {})
             formation = side_data.get("formation", "")
@@ -1809,6 +1976,13 @@ def write_match_to_db(conn: sqlite3.Connection, parsed_event: Dict[str, Any],
                 raw_stats = p["statistics"]
                 stats = raw_stats if isinstance(raw_stats, dict) else {}
                 minutes_played = stats.get("minutesPlayed")
+
+                if is_future_event and isinstance(minutes_played, (int, float)) and minutes_played > 0:
+                    logger.warning(
+                        f"[event {event_id} {side}] 跳过伪历史：未来场次 {raw_date} "
+                        f"{player_name} minutes={minutes_played}"
+                    )
+                    continue
 
                 # 从 incidents 索引中查换人时间
                 sub_info = sub_index.get((side, player_name), {})
@@ -2057,13 +2231,18 @@ def collect_single_event(client: SofaScoreClient, event: Dict[str, Any],
     # C-20261014-084：若 4 接口经 CDP 兜底已全部成功（ok_count==4），curl 层的
     # challenge 标记不代表数据缺失——放行写库（数据完整），但仍保留标记供批量
     # 轮外层决定是否冷却；仅当数据有缺口才中止。
-    if getattr(client, "challenge_detected", False) and ok_count < 4:
+    # 2026-10-31 修正：未开赛比赛的 /statistics 本就 404（赛前无统计可拉），此前把它计入
+    # "缺口"，叠加 curl 层 403 标记后误判为反爬封禁 → 整轮中止（德甲 R9 只成功 1/9，
+    # 勒沃库森/奥格斯堡/门兴/沙尔克/不来梅 5 场赛前报告全空）。改为只按赛前必需的核心
+    # 接口（detail/lineups/incidents）是否齐备判定：核心缺失才算真封禁，stats 缺失不阻断。
+    core_ok = (detail is not None and lineups_data is not None and incidents_data is not None)
+    if getattr(client, "challenge_detected", False) and not core_ok:
         logger.error(f"[event {event_id}] 检测到 Akamai 403 challenge，跳过写库并中止本轮采集")
         raise SofaScoreChallengeError(
             f"event {event_id} 触发 403 challenge（建议冷却 {CHALLENGE_COOLDOWN_SECONDS}s 后 --resume）"
         )
     if getattr(client, "challenge_detected", False):
-        logger.info(f"[event {event_id}] curl 403 但 CDP 兜底 4/4 成功，数据完整，放行写库（challenge 标记保留）")
+        logger.info(f"[event {event_id}] curl 403 但 CDP 兜底核心接口齐备，数据可用，放行写库（challenge 标记保留）")
 
     # 原始 JSON 落盘（冷存储：失败仅WARNING，不中断DB热写入，不抛异常）
     try:
@@ -2175,12 +2354,21 @@ def collect_league(client: SofaScoreClient, league: str, season: str,
     # （国际比赛日拆轮、延期比赛留在原轮），写死轮次号会导致赛程漏采。
     # 按每轮事件开赛时间戳保留与 [今天00:00, 今天+N天24:00] 重叠的轮；
     # 轮次按时间排序，遇到整轮晚于窗口即停止扫描后续轮。
+    # C-20261201-004: 仅前瞻会导致赛前 3 天窗口外开赛的轮次永不入库
+    # （fbref_match_mapping 缺失 → 复盘无法取 event_id → 事件时间线/技术统计为空）。
+    # 窗口改为 [今天00:00 - LOOKBACK_DAYS, 今天00:00 + (upcoming_window+1) 天]，
+    # 已完赛回看段用于补齐赛后 mapping。
+    LOOKBACK_DAYS = 7
     win_start_ts = win_end_ts = None
     if upcoming_window:
-        win_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-        win_start_ts = win_start.timestamp()
-        win_end_ts = (win_start + timedelta(days=upcoming_window + 1)).timestamp()
-        logger.info(f"[{league}] 日期窗口选轮: 未来 {upcoming_window} 天（自 {win_start:%Y-%m-%d} 起）")
+        today0 = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        win_start_ts = (today0 - timedelta(days=LOOKBACK_DAYS)).timestamp()
+        win_end_ts = (today0 + timedelta(days=upcoming_window + 1)).timestamp()
+        logger.info(
+            f"[{league}] 日期窗口选轮: 回看 {LOOKBACK_DAYS} 天 + 未来 {upcoming_window} 天"
+            f"（{(today0 - timedelta(days=LOOKBACK_DAYS)):%Y-%m-%d} ~ "
+            f"{(today0 + timedelta(days=upcoming_window)):%Y-%m-%d}）"
+        )
 
     # 3. 拉取每轮的比赛列表（日期窗口模式下按开赛时间过滤）
     all_events: List[Dict[str, Any]] = []
@@ -2391,8 +2579,8 @@ def main() -> None:
     )
     parser.add_argument("--leagues", type=str, default="all",
                         help="联赛列表，逗号分隔（英超,西甲,意甲,德甲,法甲）或 all")
-    parser.add_argument("--season", type=str, default="25/26",
-                        help="赛季（如 25/26, 24/25, 23/24）")
+    parser.add_argument("--season", type=str, default=None,
+                        help="赛季（如 26/27, 25/26；默认=当前赛季自动推导，C-20261024-207）")
     parser.add_argument("--rounds", type=str, default=None,
                         help="轮次范围（如 1-5 或 3）；与 --upcoming-window 互斥")
     parser.add_argument("--upcoming-window", type=int, default=None, metavar="DAYS",
@@ -2416,6 +2604,8 @@ def main() -> None:
                              "从 Edge 浏览器访问 sofascore.com 解决 Akamai challenge 后导出）")
 
     args = parser.parse_args()
+    # C-20261024-207: 赛季不手传——默认取当前赛季（原默认 25/26 已过期，会静默采错赛季）
+    args.season = args.season or current_season()
 
     # 单场/多场重采写库模式（C-20260923-062）：复用 collect_single_event，幂等覆盖
     if args.recollect:

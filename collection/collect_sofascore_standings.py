@@ -32,6 +32,7 @@ sys.path.insert(0, str(_MODEL_ROOT / "scripts"))
 sys.path.insert(0, str(_MODEL_ROOT / "features"))
 
 from final_sofascore_collector import SofaScoreClient  # noqa: E402
+from season_scope import current_season  # noqa: E402  赛季 SSOT（C-20261024-207）
 from feature_utils import normalize_team_name as _norm_cn  # noqa: E402
 try:
     from sofascore_pre_match_features import SOFA_TEAM_CN_MAP  # SofaScore 英文名 -> 中文名
@@ -146,8 +147,11 @@ def collect_league(client, logger, conn, league, want_season, snapshot_date):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--leagues", default="all", help="逗号分隔中文联赛名或 all")
-    ap.add_argument("--season", default="26/27")
+    ap.add_argument("--season", default=None,
+                    help="赛季（默认=当前赛季自动推导，C-20261024-207）")
     args = ap.parse_args()
+    # C-20261024-207: 赛季不手传——默认取当前赛季，避免新赛季无人翻页
+    args.season = args.season or current_season()
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logger = logging.getLogger("sofa_standings")

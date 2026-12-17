@@ -28,6 +28,8 @@ from pathlib import Path
 # 动态定位项目根目录
 BASE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(BASE_DIR / "scripts"))
+from season_scope import current_season  # noqa: E402  赛季 SSOT（C-20261024-207）
 
 from final_sofascore_collector import (
     DB_PATH,
@@ -93,7 +95,7 @@ def main():
             print(f"[INFO] 从 DB 映射表推断: league={league}, season={season}")
         else:
             league = league or "英超"
-            season = season or "26/27"
+            season = season or current_season()
             print(f"[WARN] DB 映射表无此 event_id，使用默认: league={league}, season={season}")
 
     # 初始化日志 + schema + 客户端

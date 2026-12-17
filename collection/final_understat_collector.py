@@ -59,6 +59,8 @@ import requests
 # ============================================================
 
 MODEL_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(MODEL_PROJECT_ROOT / "scripts"))
+from season_scope import current_season  # noqa: E402  赛季 SSOT（C-20261024-207）
 DB_PATH = MODEL_PROJECT_ROOT / "data" / "odds.db"
 LOG_DIR = MODEL_PROJECT_ROOT / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -284,6 +286,16 @@ class UnderstatCollector:
             self.logger.error(f"[{league_cn}] 无法获取赛季数据: {url}")
             return [], {}
 
+        # C-20261203-005：understat 站点维护期（2026-12 起）所有路径均返回 HTTP 200 + HTML
+        # 错误页「We will come back soon」，r.json() 必抛 JSONDecodeError。识别维护页并正常
+        # 跳过本轮；数据断供由 chain_watchdog.check_understat_stale 的 7 天滞后告警兜底，
+        # 避免把「上游维护」误判为「解析 bug」，也避免步骤假 FAIL 污染链日志。
+        ctype = (r.headers.get("content-type") or "").lower()
+        if "html" in ctype or r.text.lstrip()[:15].lower().startswith("<!doctype html"):
+            self.logger.warning(
+                f"[{league_cn}] understat 返回维护页（非 JSON，站点维护中），本轮跳过: {url}")
+            return [], {}
+
         data = r.json()
         dates = data.get("dates", [])
         teams = data.get("teams", {})
@@ -500,7 +512,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Understat xG 数据采集器")
     parser.add_argument("--leagues", type=str, default="all",
                         help="联赛名，多个用逗号分隔，或 all（英超/西甲/意甲/德甲/法甲）")
-    parser.add_argument("--season", type=str, default="26/27", help="赛季，如 26/27 25/26")
+    parser.add_argument("--season", type=str, default=None,
+                        help="赛季，如 26/27 25/26（默认=当前赛季自动推导，C-20261024-207）")
     parser.add_argument("--limit", type=int, default=None, help="每联赛最多采集场次")
     parser.add_argument("--resume", action="store_true", help="跳过已采集比赛（断点续传）")
     parser.add_argument("--include-fixtures", action="store_true",
@@ -509,6 +522,8 @@ def main() -> None:
     args = parser.parse_args()
 
     logger = setup_logger()
+    # C-20261024-207: 赛季不手传——默认取当前赛季（8 月 1 日自动翻页），杜绝新赛季无人翻页导致漏采
+    args.season = args.season or current_season()
 
     # 解析联赛
     if args.leagues.strip().lower() == "all":

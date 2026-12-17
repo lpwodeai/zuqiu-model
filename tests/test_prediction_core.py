@@ -5,7 +5,8 @@
 - CalcEngine.adjust_lambda_for_mid_score（A-002 λ 调整 + P1-13 告警钩子）
 - CalcEngine.calc_lambda_from_odds（λ 基础计算）
 - LAMBDA_DIFF_ALERT_THRESHOLD 常量
-- predict_unified mock 模式返回结构（如模型可加载）
+- 降级链契约（C-20261026-218）：让球短路 / 让球数据不足 / 总进球数据不足 /
+  Stacking 回退固定权重 / 模型加载 degraded（临时资产目录注入）
 """
 import logging
 import pytest
@@ -124,3 +125,129 @@ class TestCalcLambdaFromOdds:
         lh, la = CalcEngine.calc_lambda_from_odds(odds_data)
         assert lh <= 3.5
         assert la >= 0.3
+
+
+# ============================================================
+# C-20261026-218: 降级链契约测试
+# 纪律：
+#   ① 临时资产目录注入（tmp_path + monkeypatch），不触碰生产 assets/
+#   ② 只断言契约（method 串 / 输出 schema / 降级取值），不断言熔断缺陷
+#      `_lgb_failed`/`_xgb_failed` 永久置位行为——那是 P2 待改项，
+#      现在写断言等于把缺陷冻结进契约
+# ============================================================
+import numpy as np  # noqa: E402
+import prediction_core as pc  # noqa: E402
+from prediction_core import (  # noqa: E402
+    HandicapPredictor,
+    TotalGoalsPredictor,
+    apply_stacking_meta_learner,
+)
+
+HCP_PLACEHOLDER_KEYS = ('line', 'home_win_prob', 'draw_prob', 'away_win_prob',
+                        'prediction', 'confidence', 'open', 'close', 'method')
+
+
+class TestHandicapDegrade:
+    """P1-a: 让球两条生产可触发的降级分支"""
+
+    def _predictor(self):
+        # 模型全缺 → 必然走到降级分支，不触模型推理
+        return HandicapPredictor({'draw_model': None, 'dir_model': None,
+                                  'draw_calibrator': None,
+                                  'elo_ratings': {}, 'elo_momentum': {}})
+
+    def test_hcp_line_none_short_circuit(self):
+        """#15 竞彩未开让球盘短路（C-20261013-068）——输出占位 + 不产概率"""
+        out = self._predictor().predict(
+            {'home_team': 'A', 'away_team': 'B'},
+            {'handicap_odds': {'line': None, 'close': None,
+                               'records': [], 'open': {}}})
+        # schema 护栏：占位结果必须字段完整（防未来分支返回残缺 schema）
+        for k in HCP_PLACEHOLDER_KEYS:
+            assert k in out
+        assert out['line'] is None
+        assert out['home_win_prob'] is None
+        assert out['draw_prob'] is None
+        assert out['away_win_prob'] is None
+        assert out['confidence'] is None
+        assert out['prediction'] == '竞彩未开让球盘'
+        assert 'C-20261013-068' in out['method']
+
+    def test_no_valid_odds_marks_insufficient(self):
+        """#19 T-005 降级且赔率无效 → 数据不足 + 概率全 0（writer 走未判定口径）"""
+        out = self._predictor().predict(
+            {'home_team': 'A', 'away_team': 'B'},
+            {'handicap_odds': {'line': -0.5, 'close': None,
+                               'records': [], 'open': {}}})
+        for k in HCP_PLACEHOLDER_KEYS:
+            assert k in out
+        assert out['prediction'] == '数据不足'
+        assert out['home_win_prob'] == 0
+        assert out['draw_prob'] == 0
+        assert out['away_win_prob'] == 0
+        assert '降级' in out['method']
+
+
+class TestTotalGoalsInsufficient:
+    """P1-a: 总进球无 TG 记录（生产高频触发）"""
+
+    def test_no_tg_records_marks_insufficient(self):
+        out = TotalGoalsPredictor().predict({'tg_odds': {'records': []}})
+        for k in ('goals', 'top3', 'over_25_prob', 'prediction', 'method'):
+            assert k in out
+        assert out['goals'] == {}
+        assert out['top3'] == []
+        assert out['over_25_prob'] == 0.0
+        assert out['prediction'] == '数据不足'
+        assert out['method'] == '数据不足'
+
+
+class TestStackingDegrade:
+    """P1-b: meta-learner 5/5 硬门槛 → 缺失即回退固定权重（契约来自 docstring）"""
+
+    @staticmethod
+    def _fake_meta():
+        return {
+            'models': list(pc.STACKING_META_MODELS),
+            'feature_names': ['xgboost__win'],
+            'intercept_': np.zeros(3),
+            'coef_': np.zeros((3, 1)),
+        }
+
+    def _sub_probs(self, n):
+        return {m: {'win': 0.4, 'draw': 0.3, 'lose': 0.3}
+                for m in list(pc.STACKING_META_MODELS)[:n]}
+
+    def test_meta_requires_all_five(self, monkeypatch):
+        """5/5 → 返回概率；4/5 → None（调用方据此走固定权重）"""
+        monkeypatch.setattr(pc, '_load_stacking_meta_learner', self._fake_meta)
+        full = apply_stacking_meta_learner(self._sub_probs(5))
+        assert full is not None
+        assert abs(sum(full.values()) - 1.0) < 1e-9
+        assert apply_stacking_meta_learner(self._sub_probs(4)) is None
+
+    def test_fixed_weights_fallback_normalizes(self):
+        """固定权重回退：2~4 个模型时权重重归一化，概率和恒为 1"""
+        sub = self._sub_probs(3)
+        stacked = CalcEngine.stack_wdl_probabilities(sub, pc.STACKING_WEIGHTS)
+        assert abs(sum(stacked[k] for k in ('win', 'draw', 'lose')) - 1.0) < 1e-9
+
+
+class TestLoaderDegraded:
+    """P1-b: 资产缺失注入 → status='degraded'（生产不可达的灾难路径）"""
+
+    def test_wdl_loader_degraded_on_empty_assets(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(pc, 'ASSETS_DIR', str(tmp_path))
+        out = pc.load_wdl_model()
+        assert out['status'] == 'degraded'
+        assert out['lgb_model'] is None
+        assert out['xgb_model'] is None
+        assert out['features'] == []
+
+    def test_t005_loader_degraded_on_missing_pkl(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(pc, 'T005V3_DRAW_MODEL_PATH',
+                            str(tmp_path / 'missing_draw_detector.pkl'))
+        out = pc.load_t005v3_model()
+        assert out['status'] == 'degraded'
+        assert out['draw_model'] is None
+        assert out['dir_model'] is None

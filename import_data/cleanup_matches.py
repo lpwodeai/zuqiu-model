@@ -115,11 +115,21 @@ def cleanup(dry_run=True):
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     ids_to_remove = [row[0] for row in to_remove]
 
+    # FK 子表清单：开 PRAGMA foreign_keys=ON 时 DELETE FROM matches 会被这些表的外键拦截
+    FK_CHILD_TABLES = [
+        "model_predictions", "post_match_review", "ab_test_log", "features",
+    ]
+
     batch_size = 500
     for i in range(0, len(ids_to_remove), batch_size):
         batch = ids_to_remove[i:i + batch_size]
         placeholders = ",".join(["?"] * len(batch))
 
+        # 0) 先拿到这批 match_id（DELETE FK 子表要用到）
+        cur.execute(f"SELECT match_id FROM matches WHERE id IN ({placeholders})", batch)
+        batch_mids = [r[0] for r in cur.fetchall()]
+
+        # 1) 归档到 matches_archive
         cur.execute(f"""
             INSERT INTO matches_archive
                 (id, match_id, home_team, away_team, match_date, match_type,
@@ -132,6 +142,12 @@ def cleanup(dry_run=True):
             WHERE id IN ({placeholders})
         """, [now] + batch)
 
+        # 2) 先迁 FK 子行（PRAGMA foreign_keys=ON 时 DELETE 父行前必须清空子行）
+        mid_ph = ",".join(["?"] * len(batch_mids))
+        for child in FK_CHILD_TABLES:
+            cur.execute(f"DELETE FROM {child} WHERE match_id IN ({mid_ph})", batch_mids)
+
+        # 3) 最后删父行
         cur.execute(f"DELETE FROM matches WHERE id IN ({placeholders})", batch)
 
     conn.commit()

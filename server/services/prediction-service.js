@@ -40,8 +40,8 @@ const T006_FEATURE_SPEC_PATH = path.join(__dirname, '../../assets/t006_feature_s
 const LAMBDA_MODEL_PATH = path.join(__dirname, '../../assets/lambda_model_export.js');
 
 // C-20261004-004: 分联赛 Platt 校准参数（canonical JSON：global + leagues，双端共读）
-const XGB_CALIBRATION_JSON_PATH = path.join(__dirname, '../../assets/xgb_calibration.json');
-const LGB_CALIBRATION_JSON_PATH = path.join(__dirname, '../../assets/lgb_calibration.json');
+const XGB_CALIBRATION_JSON_PATH = path.join(__dirname, '../../assets/xgboost_calibration.json');
+const LGB_CALIBRATION_JSON_PATH = path.join(__dirname, '../../assets/lightgbm_calibration.json');
 
 // C-20260816-200: 联赛专属 draw_threshold_factor（D3: 单一来源迁至 config.yaml，JS 不再硬编码阈值）
 // C-20260823-001: 联赛分档阈值模式开关

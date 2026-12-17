@@ -24,12 +24,19 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+
+# ==================== C-206 降级阈值（10-24 链实测修正） ====================
+DEGRADED_TOTAL_TIMEOUT_MIN = 240.0   # 总时长硬上限（正常 90~120min，2x 安全裕度）
+DEGRADED_PA_RATE_MIN = 100.0          # PA 阶段最低速率（行/分），低于持续窗口即降级
+DEGRADED_PA_RATE_WINDOW_MIN = 20.0    # PA 速率判定需持续的最短时长（分钟）
+DEGRADED_EXIT_CODE = 3                # 降级退出码：链据此透传 DEGRADED_STALE_FEATURES
 
 # ==================== 路径常量 ====================
 PROJECT_ROOT = Path(__file__).resolve().parent.parent  # 项目根（features 的上一级）
@@ -42,6 +49,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 from feature_utils import normalize_team_name
 from db_utils import connect, read_sql, write_dataframe  # noqa: E402  (项目根已入 sys.path)
+from features.player_availability_features import DegradedTimeout  # noqa: E402  (C-206 降级超时)
 
 # ==================== SofaScore 英文队名 → 中文映射 ====================
 # 覆盖五大联赛 25/26 赛季所有球队（SofaScore 全名格式）
@@ -384,6 +392,21 @@ def aggregate_team_history(
     # === 4. 聚合 34 维特征（全队 23 + 位置 11，与 incremental_sofascore_features._SOFA_KEYS 同步）===
     w = team_stats["weight"]
 
+    # C-20261015-108c（窗口 A 落地）：求和型特征分母从 ÷len(team_matches) 改为 ÷Σw_avail。
+    # 根因=二次除法：time_decay_weights 已把权重归一到 Σw=1，再 ÷N 是多余常数缩放
+    # （满覆盖时值被压到 1/5）；部分覆盖时进一步稀释。Σw_avail=窗口内该键有值场次的
+    # 时间衰减权重之和（满覆盖=1.0，恢复原量级；部分覆盖<1，分母自适应缩减）。
+    # 边界：Σw_avail=0（0 覆盖场次，如 Nürnberg）→ 值保持 0.0。
+    # replay 基准：Southampton @2025-05-25 sofa_xg_5g 0.139→0.694（fix_aggregation_denominator.py 逐位验证）。
+    def _sum_avg(sub: pd.DataFrame, col: str) -> float:
+        """求和型特征：分子=Σ(x×w)，分母=Σw_avail（该键有值场次的权重和）。"""
+        if sub.empty or col not in sub.columns:
+            return 0.0
+        num = float((sub[col].fillna(0) * sub["weight"]).sum())
+        avail_eids = sub.loc[sub[col].notna(), "event_id"].unique()
+        w_avail = float(sum(match_weights[e] for e in avail_eids if e in match_weights))
+        return num / w_avail if w_avail > 0 else 0.0
+
     # (1) 评分：首发11人加权均值
     starters = team_stats[team_stats["is_starter"] == 1]
     if not starters.empty and starters["rating"].notna().any():
@@ -394,15 +417,11 @@ def aggregate_team_history(
     else:
         features["sofa_rat_5g"] = 0.0
 
-    # (2) xG：全队加权总和/场次
-    features["sofa_xg_5g"] = float(
-        (team_stats["expected_goals"].fillna(0) * w).sum() / len(team_matches)
-    )
+    # (2) xG：全队加权总和/Σw_avail
+    features["sofa_xg_5g"] = _sum_avg(team_stats, "expected_goals")
 
-    # (3) xA：全队加权总和/场次
-    features["sofa_xa_5g"] = float(
-        (team_stats["expected_assists"].fillna(0) * w).sum() / len(team_matches)
-    )
+    # (3) xA：全队加权总和/Σw_avail
+    features["sofa_xa_5g"] = _sum_avg(team_stats, "expected_assists")
 
     # (4) 传球成功率：总和比率（脏数据门禁：< PASS_SR_MIN 视为采集异常 → 0 缺失占位）
     _pass_sr = safe_div(
@@ -430,14 +449,10 @@ def aggregate_team_history(
     )
 
     # (8) 场均抢断
-    features["sofa_tackle_5g"] = float(
-        (team_stats["total_tackles"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_tackle_5g"] = _sum_avg(team_stats, "total_tackles")
 
     # (9) 场均拦截
-    features["sofa_interception_5g"] = float(
-        (team_stats["interceptions"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_interception_5g"] = _sum_avg(team_stats, "interceptions")
 
     # (10) 对抗成功率
     features["sofa_duel_sr_5g"] = safe_div(
@@ -452,36 +467,24 @@ def aggregate_team_history(
     )
 
     # (12) 场均抢回球权
-    features["sofa_recovery_5g"] = float(
-        (team_stats["ball_recoveries_sofa"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_recovery_5g"] = _sum_avg(team_stats, "ball_recoveries_sofa")
 
     # (13) 场均丢球
-    features["sofa_poss_lost_5g"] = float(
-        (team_stats["possession_lost"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_poss_lost_5g"] = _sum_avg(team_stats, "possession_lost")
 
     # (14) 场均创造绝佳机会
-    features["sofa_big_chance_c_5g"] = float(
-        (team_stats["big_chances_created"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_big_chance_c_5g"] = _sum_avg(team_stats, "big_chances_created")
 
     # (15) 场均浪费绝佳机会
-    features["sofa_big_chance_m_5g"] = float(
-        (team_stats["big_chances_missed"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_big_chance_m_5g"] = _sum_avg(team_stats, "big_chances_missed")
 
     # (16) 场均冲刺距离
-    features["sofa_sprint_km_5g"] = float(
-        (team_stats["meters_covered_sprinting_km"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_sprint_km_5g"] = _sum_avg(team_stats, "meters_covered_sprinting_km")
 
     # (17) 场均高速跑距离
-    features["sofa_hsr_km_5g"] = float(
-        (team_stats["meters_covered_high_speed_running_km"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_hsr_km_5g"] = _sum_avg(team_stats, "meters_covered_high_speed_running_km")
 
-    # (18) 场均总跑动距离（5种跑动类型之和）
+    # (18) 场均总跑动距离（5种跑动类型之和；分母=任一跑步列有值场次的 Σw_avail）
     total_dist = (
         team_stats["meters_covered_walking_km"].fillna(0)
         + team_stats["meters_covered_jogging_km"].fillna(0)
@@ -489,29 +492,30 @@ def aggregate_team_history(
         + team_stats["meters_covered_high_speed_running_km"].fillna(0)
         + team_stats["meters_covered_sprinting_km"].fillna(0)
     )
-    features["sofa_total_dist_km_5g"] = float(
-        (total_dist * w).sum() / len(team_matches)
-    )
+    _dist5 = ["meters_covered_walking_km", "meters_covered_jogging_km",
+              "meters_covered_running_km", "meters_covered_high_speed_running_km",
+              "meters_covered_sprinting_km"]
+    _dist_avail_cols = [c for c in _dist5 if c in team_stats.columns]
+    _dist_eids = team_stats.loc[
+        team_stats[_dist_avail_cols].notna().any(axis=1), "event_id"
+    ].unique()
+    _dist_w_avail = float(sum(match_weights[e] for e in _dist_eids if e in match_weights))
+    _dist_num = float((total_dist * w).sum())
+    features["sofa_total_dist_km_5g"] = _dist_num / _dist_w_avail if _dist_w_avail > 0 else 0.0
 
-    # (19) 门将扑救率（仅统计 position=G 的球员）
+    # (19) 门将扑救率（仅统计 position=G 的球员；分母=GK 该键有值场次的 Σw_avail）
     gk_stats = team_stats[team_stats["position"] == "G"]
     if not gk_stats.empty and gk_stats["gk_saves_sofa"].notna().any():
         # 场均扑救数
-        features["sofa_gk_saves_5g"] = float(
-            (gk_stats["gk_saves_sofa"].fillna(0) * gk_stats["weight"]).sum() / len(team_matches)
-        )
+        features["sofa_gk_saves_5g"] = _sum_avg(gk_stats, "gk_saves_sofa")
         # 场均扑出球（goalsPrevented 越高越好）
-        features["sofa_gk_goals_prev_5g"] = float(
-            (gk_stats["goals_prevented"].fillna(0) * gk_stats["weight"]).sum() / len(team_matches)
-        )
+        features["sofa_gk_goals_prev_5g"] = _sum_avg(gk_stats, "goals_prevented")
     else:
         features["sofa_gk_saves_5g"] = 0.0
         features["sofa_gk_goals_prev_5g"] = 0.0
 
     # (20) 场均解围
-    features["sofa_clearance_5g"] = float(
-        (team_stats["clearances"].fillna(0) * w).sum() / len(team_matches)
-    )
+    features["sofa_clearance_5g"] = _sum_avg(team_stats, "clearances")
 
     # (21) 阵型一致性：近 N 场使用不同阵型数的倒数（1=完全一致，0.5=两种阵型）
     lu = lineups_by_team.get(team_name)
@@ -539,18 +543,15 @@ def aggregate_team_history(
     # 选型依据（2026-08-28 数据探查）：优先用缺失率 <40% 的字段（goals/assists/
     #   interceptions 0%、touches/total_pass 28%、duels 33~38%、rating 29%）；
     #   高缺失字段（xG 81%、key_passes 72%、accurate_pass 83%）在位置级聚合会放大噪声，暂不纳入。
-    # 归一方式与全队特征一致：按时间衰减权重 w 加权，除以 len(team_matches) 得场均。
+    # 归一方式：求和键与全队一致 ÷Σw_avail（C-20261015-108c）；比率键 ÷Σw（不变）。
 
     # (23) 前锋线（F）：进攻终结与参与度
     fw_stats = team_stats[team_stats["position"] == "F"]
     if not fw_stats.empty:
         fw_w = fw_stats["weight"]
-        features["sofa_fw_goals_5g"] = float(
-            (fw_stats["goals"].fillna(0) * fw_w).sum() / len(team_matches))
-        features["sofa_fw_assists_5g"] = float(
-            (fw_stats["assists"].fillna(0) * fw_w).sum() / len(team_matches))
-        features["sofa_fw_touches_5g"] = float(
-            (fw_stats["touches_sofa"].fillna(0) * fw_w).sum() / len(team_matches))
+        features["sofa_fw_goals_5g"] = _sum_avg(fw_stats, "goals")
+        features["sofa_fw_assists_5g"] = _sum_avg(fw_stats, "assists")
+        features["sofa_fw_touches_5g"] = _sum_avg(fw_stats, "touches_sofa")
         features["sofa_fw_rat_5g"] = float(
             (fw_stats["rating"].fillna(0) * fw_w).sum() / fw_w.sum()) if fw_w.sum() > 0 else 0.0
     else:
@@ -563,10 +564,8 @@ def aggregate_team_history(
     mf_stats = team_stats[team_stats["position"] == "M"]
     if not mf_stats.empty:
         mf_w = mf_stats["weight"]
-        features["sofa_mf_pass_5g"] = float(
-            (mf_stats["total_pass_sofa"].fillna(0) * mf_w).sum() / len(team_matches))
-        features["sofa_mf_touches_5g"] = float(
-            (mf_stats["touches_sofa"].fillna(0) * mf_w).sum() / len(team_matches))
+        features["sofa_mf_pass_5g"] = _sum_avg(mf_stats, "total_pass_sofa")
+        features["sofa_mf_touches_5g"] = _sum_avg(mf_stats, "touches_sofa")
         features["sofa_mf_rat_5g"] = float(
             (mf_stats["rating"].fillna(0) * mf_w).sum() / mf_w.sum()) if mf_w.sum() > 0 else 0.0
     else:
@@ -578,10 +577,8 @@ def aggregate_team_history(
     df_stats = team_stats[team_stats["position"] == "D"]
     if not df_stats.empty:
         df_w = df_stats["weight"]
-        features["sofa_df_interception_5g"] = float(
-            (df_stats["interceptions"].fillna(0) * df_w).sum() / len(team_matches))
-        features["sofa_df_tackle_5g"] = float(
-            (df_stats["total_tackles"].fillna(0) * df_w).sum() / len(team_matches))
+        features["sofa_df_interception_5g"] = _sum_avg(df_stats, "interceptions")
+        features["sofa_df_tackle_5g"] = _sum_avg(df_stats, "total_tackles")
         features["sofa_df_duel_sr_5g"] = safe_div(
             (df_stats["duels_won"].fillna(0) * df_w).sum(),
             (df_stats["duels_total"].fillna(0) * df_w).sum())
@@ -630,6 +627,23 @@ def build_sofascore_pre_match_features(
       home_team_cn, away_team_cn,
       sofa_rat_5g_home, sofa_rat_5g_away, ... (34 × 2 = 68 维特征)
     """
+    # C-206: 全链降级判定（总时长 >240min 或 PA 速率 <100 行/分持续 20min）。
+    # 触发时抛 DegradedTimeout，main() 捕获后 exit 3 且不写表 → 保留昨日特征。
+    chain_start = time.time()
+
+    def _deadline(phase_rows: int, phase_start: float) -> None:
+        total_min = (time.time() - chain_start) / 60.0
+        if total_min > DEGRADED_TOTAL_TIMEOUT_MIN:
+            raise DegradedTimeout(
+                f"总时长 {total_min:.0f}min > {DEGRADED_TOTAL_TIMEOUT_MIN:.0f}min 硬上限")
+        phase_min = (time.time() - phase_start) / 60.0
+        if phase_min >= DEGRADED_PA_RATE_WINDOW_MIN and phase_rows > 0:
+            rate = phase_rows / phase_min
+            if rate < DEGRADED_PA_RATE_MIN:
+                raise DegradedTimeout(
+                    f"阶段速率 {rate:.0f} 行/分 < {DEGRADED_PA_RATE_MIN:.0f} "
+                    f"持续 {phase_min:.0f}min")
+
     print(f"[SofaScore特征] 加载数据...")
     matches_df = load_sofascore_matches(conn)
     if matches_df.empty:
@@ -648,12 +662,14 @@ def build_sofascore_pre_match_features(
 
     rows: List[Dict[str, Any]] = []
     total = len(matches_df)
+    sofa_start = time.time()
 
     for idx, match in matches_df.iterrows():
         if (idx + 1) % progress_every == 0 or idx == 0:
             pct = (idx + 1) / total * 100
             print(f"[SofaScore特征] 进度 {idx+1}/{total} ({pct:.1f}%) | "
                   f"{match['home_team']} vs {match['away_team']}")
+            _deadline(idx + 1, sofa_start)
 
         home_features = aggregate_team_history(
             match["home_team"], match["match_date"],
@@ -689,10 +705,12 @@ def build_sofascore_pre_match_features(
     try:
         from features.player_availability_features import PlayerAvailabilityFeatures
         pa_gen = PlayerAvailabilityFeatures(db_path=DB_PATH)
+        pa_start = time.time()
         pa_df = pa_gen.generate_all(
             n_recent=n_recent,
             half_life_days=half_life_days,
             progress_every=progress_every * 5,
+            progress_hook=lambda rows, total: _deadline(rows, pa_start),
         )
         pa_gen.close()
         # 仅保留特征列 + event_id，避免重复键
@@ -704,6 +722,8 @@ def build_sofascore_pre_match_features(
             if col in result_df.columns:
                 result_df[col] = result_df[col].fillna(0.0)
         print(f"[SofaScore特征] ✅ P0-3 PA特征已追加 | {len(result_df)} 场比赛 × {len(result_df.columns)} 列")
+    except DegradedTimeout:
+        raise  # C-206: 降级超时必须冒泡到 main()，不能被 PA 失败兜底吞掉
     except Exception as e:
         print(f"[SofaScore特征] ⚠️ P0-3 PA特征追加失败: {e}")
 
@@ -736,9 +756,14 @@ def main() -> int:
 
     conn = connect(db_path=db_path)
     try:
-        df = build_sofascore_pre_match_features(
-            conn, n_recent=args.n_recent, half_life_days=args.half_life,
-        )
+        try:
+            df = build_sofascore_pre_match_features(
+                conn, n_recent=args.n_recent, half_life_days=args.half_life,
+            )
+        except DegradedTimeout as dt:
+            # C-206: 触发降级阈值——不写表（保留昨日特征），exit 3 通知链透传降级标记
+            print(f"[SofaScore特征] ⚠️ C-206 降级超时: {dt}；保留昨日 sofascore_team_features，不写库")
+            return DEGRADED_EXIT_CODE
         if df.empty:
             return 1
 

@@ -43,6 +43,17 @@ from db_utils import connect  # noqa: E402
 
 DB_PATH = PROJECT_ROOT / "data" / "odds.db"
 
+
+# ==================== C-206 降级超时 ====================
+class DegradedTimeout(Exception):
+    """C-206: 特征重算触发降级（总时长 >240min 或 PA 速率 <100 行/分持续 20min）。
+
+    抛出表示应终止本次重算、保留昨日特征表（不写库），由调用方 exit 3 并
+    透传 DEGRADED_STALE_FEATURES 标记到报告生成步。
+    """
+    pass
+
+
 # ==================== 特征名称常量 ====================
 FEATURE_KEYS = [
     # 首发强度 (3维)
@@ -479,8 +490,14 @@ class PlayerAvailabilityFeatures:
         n_recent: int = 5,
         half_life_days: int = 21,
         progress_every: int = 50,
+        progress_hook=None,
     ) -> pd.DataFrame:
         """批量生成所有比赛的球员可用性特征。
+
+        Args:
+            progress_hook: 可选回调 progress_hook(rows_done: int, total: int) -> None，
+                每个进度打印点调用。C-206 用于由调用方注入超时/速率判定并抛出
+                DegradedTimeout（触发时不写表，保留昨日特征）。
 
         Returns:
             DataFrame，每行一场比赛，列包含 event_id + 24 维特征（12 维 × 主客）
@@ -505,6 +522,8 @@ class PlayerAvailabilityFeatures:
                 pct = (i + 1) / total * 100
                 print(f"[PA特征] 进度 {i+1}/{total} ({pct:.1f}%) | "
                       f"{row['home_team']} vs {row['away_team']}")
+                if progress_hook is not None:
+                    progress_hook(i + 1, total)
 
             home_features = self.compute_team_features(
                 row["home_team"], row["match_date"], n_recent, half_life_days

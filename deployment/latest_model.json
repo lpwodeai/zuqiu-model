@@ -1,11 +1,13 @@
 {
-  "latest_version": "20261018_080018",
-  "updated_at": "2026-10-18T08:00:18.651877",
+  "latest_version": "20261019_095815",
+  "updated_at": "2026-10-19T09:58:16.004809",
+  "scope": "t005_only",
+  "note": "本文件仅登记 T-005 让球产品线，不是全局模型版本；WDL 基模型版本见 wdl 子键，缺失时以 assets 下最新一批 pkl（当前 20261020_023442）为准。C-20261130-003",
   "model_paths": {
     "draw_detector": "F:\\zuqiu\\五大联赛专属模型\\五大联赛专属模型\\assets\\t005v3_draw_detector.pkl",
     "direction_predictor": "F:\\zuqiu\\五大联赛专属模型\\五大联赛专属模型\\assets\\t005v3_direction_predictor.pkl",
     "metadata": "F:\\zuqiu\\五大联赛专属模型\\五大联赛专属模型\\assets\\t005v3_metadata.json",
-    "report": "F:\\zuqiu\\五大联赛专属模型\\五大联赛专属模型\\reports\\t005v3_deployment_20261018_080018.json"
+    "report": "F:\\zuqiu\\五大联赛专属模型\\五大联赛专属模型\\reports\\t005v3_deployment_20261019_095815.json"
   },
   "calibration": {
     "temperature": 1.0,

@@ -77,6 +77,14 @@ def _read_wdl_home(db_path):
     return row
 
 
+def _read_prediction_types(db_path):
+    conn = sqlite3.connect(str(db_path))
+    types = [r[0] for r in conn.execute(
+        "SELECT prediction_type FROM model_predictions ORDER BY prediction_type")]
+    conn.close()
+    return types
+
+
 class TestMakeMatchId:
     """match_id 生成"""
 
@@ -275,3 +283,57 @@ class TestReplayAnchorResolution:
         ts, evidence = resolve_replay_anchor("2026-08-29", report)
         assert ts == "2026-08-28 12:00:00"
         assert evidence == "buildlog"
+
+
+class TestWriteGuards:
+    """C-20261026-219 降级链 writer 侧守卫（P1-a 契约的落库半）。
+
+    对应契约：降级分支产出占位/无效概率时，writer 必须拒绝落库，
+    使复盘侧走「未判定」口径，而不是把 None/0.0 当成合法预测入库。
+    """
+
+    def test_hc_line_none_skips_hc_rows(self, temp_db):
+        """#15 竞彩未开让球盘 → 跳过 HC_upper/draw/lower + matches.handicap 置 NULL。"""
+        save_pre_match_prediction(_make_minimal_pred(
+            handicap=None,
+            handicapProb={"upper": None, "draw": None, "lower": None}))
+        types = _read_prediction_types(temp_db)
+        assert not any(t.startswith("HC_") for t in types)
+        # 守卫只跳 HC，WDL 照常落库
+        assert "WDL_home" in types
+        conn = sqlite3.connect(str(temp_db))
+        hcp = conn.execute("SELECT handicap FROM matches").fetchone()[0]
+        conn.close()
+        assert hcp is None
+
+    def test_hc_line_integer_writes_hc_rows(self, temp_db):
+        """整数盘口（对照组）→ HC 三向正常落库，确认守卫不是无条件跳过。"""
+        save_pre_match_prediction(_make_minimal_pred(
+            handicap=-1,
+            handicapProb={"upper": 0.45, "draw": 0.10, "lower": 0.45}))
+        types = set(_read_prediction_types(temp_db))
+        assert {"HC_upper", "HC_draw", "HC_lower"} <= types
+
+    def test_tg_zero_prob_skips_over_under(self, temp_db):
+        """#26 数据不足（over=0.0）→ 跳过 TG_over/under 落库。"""
+        save_pre_match_prediction(_make_minimal_pred(totalGoalsProbOver=0.0))
+        types = _read_prediction_types(temp_db)
+        assert "TG_over_2_5" not in types
+        assert "TG_under_2_5" not in types
+
+    def test_tg_top3_all_invalid_skips(self, temp_db):
+        """TG Top3 概率全无效（0.0/1.0）→ 整组不落库（C-20260921-036）。"""
+        save_pre_match_prediction(_make_minimal_pred(
+            totalGoalsTop3=[{"goals": 2, "prob": 0.0},
+                            {"goals": 3, "prob": 1.0}]))
+        types = _read_prediction_types(temp_db)
+        assert "TG_top1" not in types
+        assert "TG_top3" not in types
+
+    def test_tg_valid_prob_writes_all(self, temp_db):
+        """对照组：有效概率 → over/under/top1/top3 四项全落库。"""
+        save_pre_match_prediction(_make_minimal_pred(
+            totalGoalsProbOver=0.55,
+            totalGoalsTop3=[{"goals": 2, "prob": 0.23}]))
+        types = set(_read_prediction_types(temp_db))
+        assert {"TG_over_2_5", "TG_under_2_5", "TG_top1", "TG_top3"} <= types

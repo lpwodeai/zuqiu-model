@@ -133,11 +133,13 @@ logging:
   format: '%(asctime)s - %(levelname)s - %(message)s'
   max_file_size_mb: 10
   backup_count: 5
-prediction:
-  class_to_probs:
-    base_prob: 0.33
-    certainty: 0.2
+prediction: {}
 model:
+  # ⚠️ C-20261022-184 硬编码审计：以下两段（xgboost/lightgbm）**当前不被生产训练链消费**。
+  # 生产 train_models.py USE_OPTUNA_BEST_PARAMS=True，实际参数硬编码于
+  # train_models.py 的 XGB_OPTUNA_BEST / LGB_OPTUNA_BEST 常量（2026-08-21 Optuna 30 trials）。
+  # config.yaml 这两段为更早一轮 Optuna（2026-08-05 左右）的漂移版本。
+  # 统一方向预注册为：生产硬编码值迁入 config 成为单一源（挂窗口 C 准备批，冻结解除后执行）。
   xgboost:
     max_depth: 4
     learning_rate: 0.03
@@ -322,22 +324,23 @@ pa_features:
 # 验证结果 (阿拉维斯 vs 赫塔费): 期望总进球 1.42→2.01, 大球概率 17.1%→32.6%, 主胜置信度 30.0%→33.4%
 lambda_adjustment:
   # P0: 赛季前3轮 λ 自动上浮 25% — 补偿新赛季阵容磨合不确定性
+  #   C-20261027-228: 注释"赛后复盘验证通过"但从未接线进生产 λ 基线，
+  #   保留配置（已验证未接线类，处置方向=接线独立立项或归档带注，不许静默删）
   season_boost:
     enabled: true
     max_round: 3          # 前3轮生效
     factor: 1.25           # λ 乘数
   # P1: 赔率时序信号作为 λ 调整因子 — 市场资金流向反映预期进球方向
-  odds_trend_boost:
-    enabled: true
-    home_down: 1.05        # 主胜赔率↓ → 主队 λ ×1.05
-    draw_down: 1.03        # 平局赔率↓ → 双方 λ ×1.03
-    away_up: 0.95          # 客胜赔率↑ → 客队 λ ×0.95
+  #   C-20261027-228: 全仓零读者（已精确 grep），删除（非"已验证未接线"类，无验证记录）
+  # odds_trend_boost: 已删
+  #   enabled: true / home_down / draw_down / away_up
   # P1: 联赛专属 λ 基线上调 — 西甲场均进球 2.67 高于模型基准
   league_boost:
     LaLiga: 1.10           # 西甲 λ ×1.10
     # 预留: PL/BL1/IT/FL1 当前为 1.0 (不调整)
   # P1: 比分分布拓宽 — 覆盖长尾冷门比分 (3:0/4:0)
-  poisson_max_goals: 10    # 旧值 7 → 新值 10
+  #   C-20261027-228: 全仓零读者（已精确 grep），dixon_coles.max_goals 在 unified_engine.dixon_coles 段是生产值（默认 7）
+  # poisson_max_goals: 10    # 已删（旧值 7 → 新值 10）
 
 realtime_data:
   fetch:
@@ -563,13 +566,12 @@ lambda_split:
 # 默认 false——只有红线拥有者显式拍板才开启
 # ============================================================
 class_weight_experiment:
-  active: true             # [C-072 第1步 2026-10-13] 红线拥有者显式拍板: 训练守门已开
-                           # 豁免 §15.3 红线 2 + §8.2/§13.4，仅训练层 class_weight
-                           # 训练完→冒烟→shadow_enabled=true（今晚 20:30 链起 fresh）
-  shadow_enabled: true     # [C-072 第3步 2026-10-13 17:30] 冒烟闸已通过:
-                           # 报告内容逐字节一致(438行仅时间戳字段不同) + jsonl schema 正确
-                           # + match_id 去重生效 + try/except 全隔离无 error
-                           # 今晚 20:30 生产链起每场新预测自动写影子行 → fresh 开始滚
+  # [C-20261019-149 结案 2026-10-19] N1 语义核实（C-147）裁决：实现偏离登记——
+  # 登记=WDL 平局判别力，实现=T-005 走水判别力（draw 一词双关），实验作废。
+  # 双开关关闭；候选 pkl 归档至 assets/archive/shadow_class_weight_closed_20261019/；
+  # WDL 平局判别力如重做须独立重新立项。豁免（§15.3 红线 2 + §8.2/§13.4）自始悬空、即时收回。
+  active: false            # 训练守门关闭（结案）
+  shadow_enabled: false    # 影子写入关闭（结案）
   exempted_from:
     - red_line_2_draw_weight_retrain_ban   # §15.3 红线 2 + §8.2/§13.4
   exemption_scope: training_layer_class_weight_only
