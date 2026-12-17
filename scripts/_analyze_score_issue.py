@@ -14,6 +14,9 @@ cases = [
 
 for name, lh, la, wdl_pred in cases:
     np.random.seed(42)
+    # 注（C-20261217-007 / B4）：rho=-0.30 是**离线诊断值**，生产 serving 用分联赛表
+    # （LEAGUE_RHO：英超-0.08/西甲-0.12/意甲-0.15/德甲-0.05/法甲-0.10），两者不同口径。
+    # 本脚本为一次性分析、不参与交付，故数值未改，仅标注以免误当生产口径引用。
     poisson_probs = CalcEngine.poisson_score_predict(lh, la, max_goals=7, rho=-0.30)
     mc_probs = CalcEngine.monte_carlo_score_predict(lh, la, n_sim=500, max_goals=7)
     fused = CalcEngine.fuse_score_predictions(poisson_probs, mc_probs)

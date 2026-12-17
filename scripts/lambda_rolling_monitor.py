@@ -22,10 +22,10 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 from attribution_engine import get_match_basics, get_understat_xg  # noqa: E402
 from team_name_mapping import normalize_team_name  # noqa: E402
+from model_anchors import E3_START  # noqa: E402  # SSOT（C-235），锚点唯一定义处
 
 DB = SCRIPTS.parent / "data" / "odds.db"
 LOG = SCRIPTS.parent / "reports" / "lambda_rolling_monitor_log.md"
-E3_START = "2026-10-14"
 MIN_MATCHES_DIRECTION = 10   # 初版方向检查触发
 MIN_TEAM_RECORDS = 5         # 正式读数触发（场/队）
 RECALC_THRESHOLD = 50        # E3 复盘 n≥50 → 纯 E3 重算阈值

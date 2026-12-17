@@ -44,6 +44,9 @@ DB_PATH = DATA_DIR / "odds.db"
 COLLECTED_DATA_DIR = DATA_DIR / "sporttery_collected"
 COLLECTED_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+# 赛季 SSOT（C-20261024-207）：本脚本在 scripts/ 内，直接同级导入
+from season_scope import current_season_long, season_window  # noqa: E402
+
 # 队名归一化：统一到 feature_utils 规范中文名，保证 match_id 与 500.com/SofaScore 一致
 try:
     from feature_utils import normalize_team_name as _normalize_team_name
@@ -176,7 +179,10 @@ def save_to_odds_db(match_data: dict, season: str, league_abbr: str) -> bool:
                 vals.append(match_data["actual_score"])
             if match_data.get("actual_total_goals") is not None:
                 sets.append("actual_total_goals=?")
-                vals.append(match_data["actual_total_goals"])
+                vals.append(match_data.get("actual_total_goals"))
+            if league_abbr:
+                sets.append("league=COALESCE(NULLIF(league,''),?)")
+                vals.append(league_abbr)
             sets.append("updated_at=datetime('now')")
             vals.append(odds_match_id)
             cursor.execute(
@@ -187,15 +193,16 @@ def save_to_odds_db(match_data: dict, season: str, league_abbr: str) -> bool:
             # INSERT 新行
             cursor.execute("""
                 INSERT OR REPLACE INTO matches 
-                (match_id, home_team, away_team, match_date, match_type, 
+                (match_id, home_team, away_team, match_date, match_type, league,
                  handicap, handicap_source, actual_wdl, actual_handicap, actual_score, actual_total_goals, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'sporttery', ?, ?, ?, ?, datetime('now'))
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'sporttery', ?, ?, ?, ?, datetime('now'))
             """, (
                 odds_match_id,
                 home_team,
                 away_team,
                 match_data.get("match_date", ""),
                 match_type,
+                league_abbr,
                 handicap_val,
                 actual_wdl,
                 actual_handicap,
@@ -667,9 +674,8 @@ async def main():
     parser = argparse.ArgumentParser(description="sporttery.cn 竞彩足球时序赔率采集器 v2")
     parser.add_argument("--league", type=str, default="all",
                        choices=["all", "英超", "意甲", "西甲", "德甲", "法甲"])
-    parser.add_argument("--season", type=str, default="2024-2025",
-                       choices=list(SEASON_RANGES.keys()),
-                       help="赛季 (默认: 2024-2025)")
+    parser.add_argument("--season", type=str, default=None,
+                       help="赛季长格式，如 2026-2027（默认=当前赛季自动推导，C-20261024-207）")
     parser.add_argument("--start-date", type=str, default=None,
                        help="覆盖开始日期 (YYYY-MM-DD)")
     parser.add_argument("--end-date", type=str, default=None,
@@ -681,7 +687,10 @@ async def main():
     args = parser.parse_args()
 
     # 确定日期范围
-    season_cfg = SEASON_RANGES.get(args.season, SEASON_RANGES["2024-2025"])
+    # C-20261024-207: 赛季不手传；新赛季不在 SEASON_RANGES 内时用日期推导窗口，
+    # 不再回落 `SEASON_RANGES["2024-2025"]`（原逻辑会静默采集 2 年前的赛季）
+    args.season = args.season or current_season_long()
+    season_cfg = SEASON_RANGES.get(args.season) or season_window(args.season)
     start_date = args.start_date or season_cfg["start"]
     end_date = args.end_date or season_cfg["end"]
 

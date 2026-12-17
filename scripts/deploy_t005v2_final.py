@@ -259,6 +259,42 @@ def build_team_elo_snapshot(cutoff_date=None):
     raw['away_n'] = raw['away_team'].apply(normalize_team_name)
     df = raw.drop_duplicates(subset=['match_date', 'home_n', 'away_n'], keep='first').reset_index(drop=True)
 
+    # C-20261214-006（C-190 批 1b D2·仅日期口径）：同队对 ±1 天双键折叠。
+    # 同一物理比赛可能以 CN/EN 两键落在 matches 且 match_date 差 1 天（实测 29 例），
+    # 上面 subset=(match_date, home_n, away_n) 漏折叠 → Elo 重放把同一场计两次。
+    # 只折叠日期口径，不改队名归一（Elo 身份归一 = 窗口 E，此处一个字符不碰）。
+    # 取舍：优先保留 500 开球日权威行（odds500_match 存在该键），否则保留较早行。
+    if not df.empty:
+        _c = sqlite3.connect(DB_PATH)
+        try:
+            _auth = dict(_c.execute("SELECT match_id, match_date FROM odds500_match").fetchall())
+        except Exception:  # noqa: BLE001 表缺失 → 退化为保留较早行
+            _auth = {}
+        finally:
+            _c.close()
+        df = df.sort_values(['home_n', 'away_n', 'match_date', 'match_id']).reset_index(drop=True)
+        _keep, _prev = [], {}
+        for _i, _r in df.iterrows():
+            _key = (_r['home_n'], _r['away_n'])
+            _cur = str(_r['match_date'])[:10]
+            _pd = _prev.get(_key)
+            if _pd and _cur:
+                try:
+                    _gap = (datetime.fromisoformat(_cur) - datetime.fromisoformat(_pd)).days
+                except ValueError:
+                    _gap = 99
+                if 0 < _gap <= 1:
+                    _cur_auth = str(_auth.get(_r['match_id']) or '')[:10]
+                    _prev_auth = str(_auth.get(df.at[_keep[-1], 'match_id']) or '')[:10]
+                    if _cur_auth and not _prev_auth:
+                        _keep[-1] = _i
+                        _prev[_key] = _cur_auth
+                        continue
+                    continue
+            _keep.append(_i)
+            _prev[_key] = _cur
+        df = df.loc[_keep].sort_values(['match_date', 'match_id']).reset_index(drop=True)
+
     team_raw_names = {}
     for _, r in raw.iterrows():
         if re.search(r'[A-Za-z]', r['home_team']):
@@ -717,10 +753,13 @@ def main():
     print("\n💾 Step 4: 保存最终模型...")
 
     draw_model_path = os.path.join(ASSETS_DIR, 't005v2_final_draw_detector.pkl')
+    # [C-20261026-216] 墓碑产物：本 pkl 全仓零消费方（serving 已迁 v3，prediction_core 只读
+    # t005v3_*）。写分支保留仅为 as-of 重放可复现，产物不得视为生产资产；删除待 L4 批签字。
     with open(draw_model_path, 'wb') as f:
         pickle.dump(final_draw_model, f)
 
     dir_model_path = os.path.join(ASSETS_DIR, 't005v2_final_direction_predictor.pkl')
+    # [C-20261026-216] 同上：零消费方墓碑产物，勿当生产资产引用。
     with open(dir_model_path, 'wb') as f:
         pickle.dump(final_dir_model, f)
 

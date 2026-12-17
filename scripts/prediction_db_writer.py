@@ -55,6 +55,7 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(ODDS_DB))
     conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -68,13 +69,38 @@ def _ensure_is_replay_column(conn: sqlite3.Connection) -> None:
         )
 
 
+def _ensure_method_column(conn: sqlite3.Connection) -> None:
+    """C-206: 旧库幂等迁移 method 列（降级标记 DEGRADED_STALE_FEATURES 落点，NULL=正常预测）。"""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(model_predictions)")}
+    if "method" not in cols:
+        conn.execute(
+            "ALTER TABLE model_predictions "
+            "ADD COLUMN method TEXT"
+        )
+
+
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def make_match_id(match_date: str, home_en: str, away_en: str) -> str:
+    """生成 match_id: {date}_{home_en}_{away_en}。
+
+    C-20261022 风险提示：clean 仅合并连续空格，不把空格替换为下划线，
+    多词队名（Real Betis / FC Barcelona / AS Roma 等）的 match_id 内部含空格。
+    任何对 match_id 做 .split(' ')[0] 的操作都会截断为 {date}_{first_word}
+    （历史根因：g2_collision_clear.py 旧版从 reason 字符串提取 new_mid 时触发）。
+    消费端必须用 match_id 整体作为键，禁止按空格切分取首段。
+    """
     clean = lambda s: " ".join(str(s).strip().split())
-    return f"{match_date}_{clean(home_en)}_{clean(away_en)}"
+    mid = f"{match_date}_{clean(home_en)}_{clean(away_en)}"
+    # C-20261217-003 (P2a): 观测层——只统计、不拦截、不改键、不改返回值
+    try:
+        from identity_guard import audit_match_id
+        audit_match_id(mid, writer="prediction_db_writer")
+    except Exception:
+        pass
+    return mid
 
 
 def derive_season(match_date: str) -> str:
@@ -84,9 +110,43 @@ def derive_season(match_date: str) -> str:
     return f"{y}-{y + 1}" if m >= 8 else f"{y - 1}-{y}"
 
 
+# C-20261021-176 B2: matches 建行查重（幻影双身份第二防御层，源头修复见 discover B1）。
+# 判重口径 = match_date + 双侧 canonical 归一队名（team_names，P2/P4 同源）同日同对阵，
+# league 双侧非空时须一致（单侧 NULL 不阻断——本表无 kickoff 列，四元组中的 kickoff
+# 维度以现有列为准；同日同主客归一命中在五大联赛无双赛场景，C-144 已证）。
+# 命中 -> 采用既有 match_id（自愈到 canonical 身份），跳过建行，杜绝幻影双身份。
+def _find_duplicate_match_row(conn: sqlite3.Connection, pred: dict, match_id: str):
+    """同日同对阵（canonical 归一）查重；命中返回既有 match_id，否则 None。"""
+    try:
+        from team_names import normalize_team_name as _n_en
+    except Exception:
+        return None
+    h = _n_en(pred.get("homeTeam") or "")
+    a = _n_en(pred.get("awayTeam") or "")
+    if not h or not a:
+        return None
+    lg_in = str(pred.get("league") or "").strip()
+    hits = []
+    for mid, ht, at, lg in conn.execute(
+            "SELECT match_id, home_team, away_team, league FROM matches WHERE match_date=?",
+            (pred["matchDate"],)).fetchall():
+        if mid == match_id:
+            return None  # 同键已存在：INSERT OR IGNORE 幂等即可，非重复
+        if _n_en(ht) == h and _n_en(at) == a:
+            if lg and lg_in and str(lg).strip() != lg_in:
+                continue
+            hits.append(mid)
+    if not hits:
+        return None
+    # 确定性择一：优先 CN canonical 键（与 v5 归一 C-20261105-032 同向；C-20261109-004 修正），其次最早创建
+    hits.sort(key=lambda m: (not any("\u4e00" <= c <= "\u9fff" for c in m), m))
+    return hits[0]
+
+
 def save_pre_match_prediction(pred: dict, model_version: str = DEFAULT_MODEL_VERSION,
                               is_replay: bool = False,
-                              pred_timestamp: str = None) -> str:
+                              pred_timestamp: str = None,
+                              method: str = None) -> str:
     """写入一场比赛的赛前预测（matches + model_predictions，幂等）。
 
     pred 字段（与 prediction-writer.js 输入一致）:
@@ -107,6 +167,8 @@ def save_pre_match_prediction(pred: dict, model_version: str = DEFAULT_MODEL_VER
     # dict 内嵌字段与显式参数等价（显式参数优先）
     is_replay = bool(is_replay or pred.get("isReplay"))
     pred_timestamp = pred_timestamp or pred.get("predTimestamp")
+    # C-206: method 显式参数优先，否则取 pred["method"]（serializable_to_pred 透传的 _method）
+    method = method if method is not None else pred.get("method")
     match_id = make_match_id(pred["matchDate"], pred["homeTeam"], pred["awayTeam"])
     row_ts = pred_timestamp or _now_iso()
     replay_flag = 1 if is_replay else 0
@@ -122,6 +184,15 @@ def save_pre_match_prediction(pred: dict, model_version: str = DEFAULT_MODEL_VER
     conn = _connect()
     try:
         _ensure_is_replay_column(conn)
+        _ensure_method_column(conn)
+        # C-20261021-176 B2: 建行查重——同日同对阵（canonical 归一）已有行时采用既有
+        # 身份（自愈），不新建幻影行；写入路径（预测/复盘）随 match_id 一并落到 canonical 键。
+        _existing = _find_duplicate_match_row(conn, pred, match_id)
+        if _existing:
+            logger.warning(
+                "matches 建行查重命中: %s -> 采用既有身份 %s（防幻影双身份, C-20261021-176）",
+                match_id, _existing)
+            match_id = _existing
         # 1. matches 表（赛前无 actual 字段，赛后由 updatePostMatchResult 回填）
         conn.execute(
             """INSERT OR IGNORE INTO matches
@@ -142,11 +213,12 @@ def save_pre_match_prediction(pred: dict, model_version: str = DEFAULT_MODEL_VER
         # C-20260922-053: timestamp/is_replay 改 MIN 语义——赛后重跑只覆盖数据列，
         # 不抹掉更早的赛前时间证据，真赛前行(is_replay=0)不被回放补算污染。
         # P0-06: 追加 input_snapshot_json / feature_version / config_version / model_version 四溯源字段
+        # C-206: 追加 method 列（降级标记 DEGRADED_STALE_FEATURES 落点；NULL=正常预测）
         insert_pred = (
             "INSERT INTO model_predictions "
             "(match_id, model_name, prediction_type, prediction, probability, confidence, timestamp, "
-            " is_replay, input_snapshot_json, feature_version, config_version, model_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            " is_replay, input_snapshot_json, feature_version, config_version, model_version, method) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(match_id, model_name, prediction_type) DO UPDATE SET "
             " prediction=excluded.prediction, probability=excluded.probability, "
             " confidence=excluded.confidence, "
@@ -155,13 +227,15 @@ def save_pre_match_prediction(pred: dict, model_version: str = DEFAULT_MODEL_VER
             " input_snapshot_json=excluded.input_snapshot_json, "
             " feature_version=excluded.feature_version, "
             " config_version=excluded.config_version, "
-            " model_version=excluded.model_version"
+            " model_version=excluded.model_version, "
+            " method=excluded.method"
         )
         extra = (
             pred.get("input_snapshot_json"),
             pred.get("feature_version"),
             pred.get("config_version"),
             model_version,
+            method,
         )
 
         wdl = pred.get("wdl") or {}
@@ -325,7 +399,8 @@ _SUBMODEL_DIRS = (("win", "home", "主胜"), ("draw", "draw", "平"), ("lose", "
 
 def save_submodel_probs(match_date: str, home_team: str, away_team: str,
                         sub_models: dict, model_version: str = DEFAULT_MODEL_VERSION,
-                        is_replay: bool = False, pred_timestamp: str = None) -> int:
+                        is_replay: bool = False, pred_timestamp: str = None,
+                        league: str = "") -> int:
     """写入一场比赛 5 个基础子模型的 WDL 三向概率（最多 15 行，UPSERT 幂等）。
 
     C-20261011-049：子模型概率此前只活在赛前报告 MD 中（model_predictions 仅
@@ -335,6 +410,11 @@ def save_submodel_probs(match_date: str, home_team: str, away_team: str,
     prediction_type 命名：Submodel_<DC|XGB|LGB|Elo|Bayes>_<home|draw|away>
     写入/时间语义与 save_pre_match_prediction 完全一致（timestamp、is_replay
     取 MIN；概率走 _is_valid_prob 守卫，脏值跳过）。返回写入行数。
+    C-20261105-021：本函数原先裸拼 `make_match_id(date, home_en, away_en)`，与主预测
+    路径（`save_pre_match_prediction` → `_find_duplicate_match_row` 自愈）不一致：
+    同日同对阵存在 CN 身份（matches 锚在 CN 键）时，子模型行会写到无锚的 EN 键上，
+    触发 `FOREIGN KEY constraint failed` 并整批中止（C-20261105-017 实锤）。
+    现复用同一套 canonical 自愈：命中既有身份则改用它，保持两条路径键解析同源。
     """
     match_id = make_match_id(match_date, home_team, away_team)
     row_ts = pred_timestamp or _now_iso()
@@ -344,6 +424,21 @@ def save_submodel_probs(match_date: str, home_team: str, away_team: str,
     conn = _connect()
     try:
         _ensure_is_replay_column(conn)
+        _ensure_method_column(conn)
+        # C-20261105-021：canonical 自愈（与主预测路径同源，C-176 B2）
+        if league:
+            healed = _find_duplicate_match_row(
+                conn,
+                {"matchDate": match_date, "homeTeam": home_team,
+                 "awayTeam": away_team, "league": league},
+                match_id,
+            )
+            if healed:
+                logger.warning(
+                    "[子模型键自愈] %s_%s_%s -> %s（同日同对阵既有身份）",
+                    match_date, home_team, away_team, healed,
+                )
+                match_id = healed
         insert_pred = (
             "INSERT INTO model_predictions "
             "(match_id, model_name, prediction_type, prediction, probability, confidence, timestamp, "
@@ -376,17 +471,43 @@ def save_submodel_probs(match_date: str, home_team: str, away_team: str,
     return written
 
 
+LAST_SUB_SKIPS: list = []
+
+
 def batch_save_submodel_probs(rows: list, model_version: str = DEFAULT_MODEL_VERSION) -> int:
     """批量落库行式结果（generate_unified_report rows 结构：含 home_en/away_en/
-    match_date/sub_models/_is_replay/_pred_timestamp）。返回总写入行数。"""
+    match_date/sub_models/_is_replay/_pred_timestamp）。返回总写入行数。
+
+    C-20261105-021：逐场容错——单场异常不再中止整批（原先首场 FK 失败 → 后续场次
+    全部丢失，西班牙人/斯图加特/勒芒 3 场缺 `Submodel_*` 即此病）。每场
+    `save_submodel_probs` 独立连接 = 独立事务，异常时该场整场回滚、已写场次保留；
+    失败场次落 `LAST_SUB_SKIPS` 并升 ERROR 日志（不再静默降级）。
+    """
+    global LAST_SUB_SKIPS
     total = 0
+    skips: list = []
     for r in rows:
-        total += save_submodel_probs(
-            r["match_date"], r["home_en"], r["away_en"], r.get("sub_models"),
-            model_version=model_version,
-            is_replay=bool(r.get("_is_replay")),
-            pred_timestamp=r.get("_pred_timestamp"),
-        )
+        try:
+            total += save_submodel_probs(
+                r["match_date"], r["home_en"], r["away_en"], r.get("sub_models"),
+                model_version=model_version,
+                is_replay=bool(r.get("_is_replay")),
+                pred_timestamp=r.get("_pred_timestamp"),
+                league=str(r.get("league") or r.get("_league") or ""),
+            )
+        except Exception as e:  # 单场失败隔离（FK/脏值/锁等）
+            skips.append({
+                "match_date": r.get("match_date"),
+                "home_en": r.get("home_en"),
+                "away_en": r.get("away_en"),
+                "error": f"{type(e).__name__}: {e}",
+            })
+            logger.error("[子模型跳过] %s_%s_%s -> %s: %s",
+                         r.get("match_date"), r.get("home_en"), r.get("away_en"),
+                         type(e).__name__, e)
+    LAST_SUB_SKIPS = skips
+    if skips:
+        logger.error("[子模型批量] %d/%d 场写入失败（详见 _SUB_SKIPS）", len(skips), len(rows))
     return total
 
 
@@ -428,6 +549,8 @@ def serializable_to_pred(m: dict) -> dict:
         # C-20260922-053: 赛后回放补算标记与赛前锚点时间戳
         "isReplay": bool(m.get("_is_replay")),
         "predTimestamp": m.get("_pred_timestamp"),
+        # C-206: 0a-3 超时降级标记（→ model_predictions.method；None=正常预测）
+        "method": m.get("_method"),
     }
 
 

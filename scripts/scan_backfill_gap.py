@@ -39,7 +39,12 @@ def _ro_conn():
 
 
 def collect_gaps(conn):
-    """返回 [(match_id, match_date, lag_days, signals), ...]，按 lag 降序。"""
+    """返回 [(match_id, match_date, lag_days, signals), ...]，按 lag 降序。
+
+    口径修正（C-20261105-024）：排除 CN/EN 双胞胎——同一场比赛在
+    model_predictions 中若已存在另一键（同日、同对阵的另一语言键），
+    则不算「无预测」，不列入缺口。只保留「同日无任何键」的真缺口。
+    """
     today = date.today()
     rows = {}
 
@@ -72,6 +77,44 @@ def collect_gaps(conn):
             continue
         if lag < 2 and "pmr" not in sig:
             continue  # 48h 缓冲内且非复盘实锤 → 正常滞后，不计
+
+        # 口径修正：CN/EN 双胞胎探测（C-20261105-024）
+        # 同日、同对阵的另一语言键已有预测 → 不算缺口
+        parts = mid.split("_", 2)
+        if len(parts) == 3:
+            d, h, a = parts
+            # 查 team_mapping 找另一语言
+            h_cn = [r[0] for r in conn.execute(
+                "SELECT standard_name FROM team_mapping WHERE original_name=?", (h,)
+            )]
+            a_cn = [r[0] for r in conn.execute(
+                "SELECT standard_name FROM team_mapping WHERE original_name=?", (a,)
+            )]
+            # 反向：CN 键 → EN 键
+            h_en = [r[0] for r in conn.execute(
+                "SELECT original_name FROM team_mapping WHERE standard_name=?", (h,)
+            )]
+            a_en = [r[0] for r in conn.execute(
+                "SELECT original_name FROM team_mapping WHERE standard_name=?", (a,)
+            )]
+            twins = set()
+            for x in h_cn + h_en:
+                for y in a_cn + a_en:
+                    twins.add(f"{d}_{x}_{y}")
+            # 检查双胞胎是否有预测
+            has_twin_pred = False
+            for t in twins:
+                if t == mid:
+                    continue
+                n = conn.execute(
+                    "SELECT 1 FROM model_predictions WHERE match_id=? LIMIT 1", (t,)
+                ).fetchone()
+                if n:
+                    has_twin_pred = True
+                    break
+            if has_twin_pred:
+                continue  # 双胞胎已有预测，不算缺口
+
         out.append((mid, mdate, lag, sig))
     out.sort(key=lambda r: -r[2])
     return out

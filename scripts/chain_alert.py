@@ -55,6 +55,15 @@ FATAL_STEPS = (
 _OK_EXIT_VALUES = {0, "0", "SKIP-FLAG", "SKIP-0", "SKIP", None}
 
 
+def _normalize_exit_code(val):
+    """链心跳 JSON 中的 exit_code 可能是 dict（PowerShell [pscustomobject] 序列化产物，
+    形如 {"value":0,"PSComputerName":"localhost",...}）；统一归一化为 hashable 的
+    标准值，供 in _OK_EXIT_VALUES 判定。"""
+    if isinstance(val, dict):
+        return val.get("value", val)
+    return val
+
+
 def now_cn() -> datetime:
     return datetime.now(CN_TZ)
 
@@ -83,7 +92,7 @@ def evaluate_result(result: dict) -> list[str]:
     if not result.get("finished_at"):
         fatal.append(f"{chain} 心跳存在但无完成标记（中断/超时被杀）")
     steps = result.get("steps") or []
-    seen = {s.get("step"): s.get("exit_code") for s in steps}
+    seen = {s.get("step"): _normalize_exit_code(s.get("exit_code")) for s in steps}
     for name in FATAL_STEPS:
         code = seen.get(name)
         if code not in _OK_EXIT_VALUES:
@@ -92,9 +101,10 @@ def evaluate_result(result: dict) -> list[str]:
     for s in steps:
         nm = s.get("step", "")
         if chain == "report_regen_2330" and nm.startswith("regen"):
-            if s.get("exit_code") not in _OK_EXIT_VALUES:
-                fatal.append(f"{nm} exit={s.get('exit_code')}")
-    ec = result.get("exit_code")
+            ec_norm = _normalize_exit_code(s.get("exit_code"))
+            if ec_norm not in _OK_EXIT_VALUES:
+                fatal.append(f"{nm} exit={ec_norm}")
+    ec = _normalize_exit_code(result.get("exit_code"))
     if ec not in _OK_EXIT_VALUES and not fatal:
         fatal.append(f"链整体 exit_code={ec}")
     return fatal

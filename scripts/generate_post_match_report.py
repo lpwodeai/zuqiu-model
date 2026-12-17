@@ -46,7 +46,7 @@ import re
 import unicodedata
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -71,7 +71,7 @@ from attribution_engine import (  # noqa: E402
 )
 
 REPORT_VERSION = "v1.0"
-ATTRIBUTION_VERSION = "attribution_engine v1.0"
+ATTRIBUTION_VERSION = "attribution_engine v2.0"  # C-20261021-170：通道×桶矩阵
 
 WDL_CN = {"WDL_home": "主胜", "WDL_draw": "平局", "WDL_away": "客胜"}
 ACTUAL_WDL_NORM = {"主胜": "主胜", "平局": "平局", "客胜": "客胜",
@@ -244,35 +244,122 @@ def load_review_rows(conn: sqlite3.Connection, match_date: Optional[str],
     return deduped
 
 
+def _resolve_sibling_pred_mid(conn: sqlite3.Connection, match_id: str) -> Optional[str]:
+    """只读：解析同一场物理比赛的另一个预测键（CN/EN 双轨）。
+
+    背景（C-20261213-001）：generate_unified_report_v2.0 主预测链路与
+    t006_score_predictor_v5 比分网格链路会把同一场比赛的预测分别写到 EN/CN 两套
+    match_id 下 → 复盘行按主键查不到 WDL_home，pred_wdl 留空、summary 命中率全「未判定」。
+    当主键无 WDL_home 时，按 日期±2天 + 队名 token 重叠（复用 _resolve_stat500 同款
+    防误配「唯一最高分」逻辑），从 model_predictions 中找到带 WDL_home 的兄弟键。
+    不重命名任何 match_id，仅读侧解析。
+    """
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})_(.+?)_(.+)$", match_id or "")
+    if not m:
+        return None
+    date = m.group(1)
+    home_raw, away_raw = m.group(2), m.group(3)
+    try:
+        from attribution_engine import _cn_to_en_team
+        home_en = _cn_to_en_team(home_raw) or home_raw
+        away_en = _cn_to_en_team(away_raw) or away_raw
+    except Exception:  # noqa: BLE001
+        home_en, away_en = home_raw, away_raw
+    rh, ra = _norm_en_team(home_en), _norm_en_team(away_en)
+    dates = [date]
+    try:
+        d0 = datetime.strptime(date, "%Y-%m-%d")
+        for delta in (1, -1, 2, -2):
+            dates.append((d0 + timedelta(days=delta)).strftime("%Y-%m-%d"))
+    except ValueError:
+        pass
+    best: Optional[str] = None
+    best_score = second = 0
+    seen: set = set()
+    for cand_date in dates:
+        for cand in conn.execute(
+                "SELECT DISTINCT match_id FROM model_predictions "
+                "WHERE match_id LIKE ? AND prediction_type='WDL_home'",
+                (cand_date + "%",)):
+            cmid = cand["match_id"]
+            if cmid == match_id or cmid in seen:
+                continue
+            seen.add(cmid)
+            cm = re.match(r"^(\d{4}-\d{2}-\d{2})_(.+?)_(.+)$", cmid or "")
+            if not cm:
+                continue
+            ho = len(rh & _norm_en_team(cm.group(2)))
+            ao = len(ra & _norm_en_team(cm.group(3)))
+            if ho < 1 or ao < 1:
+                continue
+            score = ho + ao
+            if score > best_score:
+                second, best_score, best = best_score, score, cmid
+            elif score > second:
+                second = score
+    if best and best_score > second:  # 唯一最高分，防误配
+        return best
+    return None
+
+
 def load_predictions(conn: sqlite3.Connection, match_id: str) -> Dict[str, Any]:
-    """从 model_predictions 读取 WDL/Lambda/TG/HC 预测（最新 model_name）。"""
+    """从 model_predictions 读取 WDL/Lambda/TG/HC 预测（最新 model_name）。
+
+    C-20261213-001：同一场比赛预测可能分裂在 CN/EN 两套 match_id（主预测链路写 EN，
+    比分网格链路写 CN）。主键查不到 WDL_home 时，自动解析兄弟键并合并读取，
+    保证复盘口径=发布口径。不重命名任何 match_id，仅读侧聚合；已对齐场次行为不变。
+    """
     cur = conn.cursor()
+    # 主键优先：保持已对齐场次行为完全不变
     cur.execute(
         "SELECT model_name FROM model_predictions WHERE match_id=? "
         "AND prediction_type='WDL_home' ORDER BY id DESC LIMIT 1", (match_id,),
     )
     row = cur.fetchone()
     model_name = row["model_name"] if row else None
+
+    mids: List[str] = [match_id]
+    if not model_name:
+        # 主键无 WDL → 尝试 CN/EN 兄弟键（C-20261213-001 键对齐）
+        sibling = _resolve_sibling_pred_mid(conn, match_id)
+        if sibling:
+            mids.append(sibling)
+            cur.execute(
+                "SELECT model_name FROM model_predictions WHERE match_id IN (%s) "
+                "AND prediction_type='WDL_home' ORDER BY id DESC LIMIT 1"
+                % ",".join("?" * len(mids)),
+                mids,
+            )
+            row = cur.fetchone()
+            model_name = row["model_name"] if row else None
+
     pred: Dict[str, Any] = {"model_name": model_name}
 
     if model_name:
+        placeholders = ",".join("?" * len(mids))
         cur.execute(
             "SELECT prediction_type, prediction, probability FROM model_predictions "
-            "WHERE match_id=? AND model_name=?",
-            (match_id, model_name),
+            "WHERE match_id IN (%s) AND model_name=? ORDER BY id DESC"
+            % placeholders,
+            mids + [model_name],
         )
         for pt, prediction, probability in cur.fetchall():
-            pred[pt] = {"prediction": prediction, "probability": float(probability) if probability is not None else None}
+            # 同一 prediction_type 在主键/兄弟键都有时，取 id 最新行（ORDER BY id DESC 已保证首条）
+            if pt not in pred:
+                pred[pt] = {"prediction": prediction,
+                            "probability": float(probability) if probability is not None else None}
 
     # C-20261011-040: 主发布者缺 TG_top1/TG_top3 时（历史断层，如 v2.0 时代未回写），
-    # 回退读取该类型任意最新发布行（含 prematch_md_backfill 回填行）。
+    # 回退读取该类型任意最新发布行（含 prematch_md_backfill 回填行）。跨主键+兄弟键取最新。
     for pt in ("TG_top1", "TG_top3"):
         if pt in pred:
             continue
+        placeholders = ",".join("?" * len(mids))
         cur.execute(
             "SELECT prediction, probability FROM model_predictions "
-            "WHERE match_id=? AND prediction_type=? ORDER BY id DESC LIMIT 1",
-            (match_id, pt),
+            "WHERE match_id IN (%s) AND prediction_type=? ORDER BY id DESC LIMIT 1"
+            % placeholders,
+            mids + [pt],
         )
         _row = cur.fetchone()
         if _row:
@@ -358,7 +445,14 @@ def compute_review_fields(conn: sqlite3.Connection, review: sqlite3.Row, pred: D
     pred_hcp = pred.get("pred_hcp")
     actual_hcp = _resolve_actual_hcp(conn, review)
     fields["actual_hcp_resolved"] = actual_hcp  # 供报告渲染使用
-    fields["hcp_correct"] = (1 if (pred_hcp and actual_hcp and pred_hcp == actual_hcp) else 0) if (pred_hcp and actual_hcp) else None
+    # G12（C-20261214-020）：pred_hcp 随复盘落库，方向不再丢失
+    fields["pred_hcp"] = pred_hcp
+    # G13（C-20261214-020）：走水=退款，不判对错；历史 hcp_correct 不改写（本函数对历史行写入 None 会被跳过）
+    fields["hcp_push"] = (1 if actual_hcp == "走水" else 0) if actual_hcp else None
+    if actual_hcp == "走水":
+        fields["hcp_correct"] = None
+    else:
+        fields["hcp_correct"] = (1 if (pred_hcp and actual_hcp and pred_hcp == actual_hcp) else 0) if (pred_hcp and actual_hcp) else None
 
     # 总进球精确档位（C-20260921-035：Top1 命中 / Top3 覆盖；口径同 Score 模式）
     actual_tg = review["actual_tg"]
@@ -489,12 +583,30 @@ def compute_data_quality(conn: sqlite3.Connection, review: sqlite3.Row, pred: Di
         issues.append("model_predictions 无 WDL 预测行")
         cover.append({"type": "模型 WDL 预测", "status": "⚠️", "note": "无"})
 
-    return {
+    # C-20261022-190：结果源审计（只展示来源，不参与评分——冻结期零行为口径）
+    mrow = conn.execute(
+        "SELECT actual_score, actual_wdl FROM matches WHERE match_id=?",
+        (review["match_id"],),
+    ).fetchone()
+    if mrow and (mrow["actual_score"] or "").strip():
+        cover.append({"type": "结果回填(matches)", "status": "✅", "note": "canonical 已回填"})
+    else:
+        cover.append({"type": "结果回填(matches)", "status": "⚠️",
+                      "note": "未回填；本报告结果源=SofaScore 缓存（非 canonical matches）"})
+
+    out = {
         "score": round(max(0.0, min(1.0, score)), 2),
         "coverage": cover,
         "issues": issues,
         "alert": score < 0.7,
     }
+    # C-20261022-190：赔率读取审计（只加字段、不设计分）
+    if odds_hist:
+        out["odds_audit"] = {
+            "source_keys": odds_hist.get("source_keys") or [odds_hist.get("odds_id")],
+            "snapshot_times": odds_hist.get("snapshot_times") or [],
+        }
+    return out
 
 
 # ==================== 章节渲染 ====================
@@ -623,7 +735,9 @@ def _section2_vs_actual(review: sqlite3.Row, pred: Dict[str, Any], fields: Dict[
     hcp_dev = ""
     if pred_hcp and act_hcp != "—" and pred_hcp != act_hcp:
         hcp_dev = f"模型{pred_hcp}，实际{act_hcp}"
-    s += f"| 让球 | {pred_hcp or '—'} | {act_hcp} | {_mark(fields.get('hcp_correct'))} | {hcp_dev} |\n"
+    # G13：走水=退款，不显示 ✓/✗
+    _hcp_mark = "退款" if (fields.get("hcp_push") == 1 or act_hcp == "走水") else _mark(fields.get('hcp_correct'))
+    s += f"| 让球 | {pred_hcp or '—'} | {act_hcp} | {_hcp_mark} | {hcp_dev} |\n"
 
     # C-20260921-035：总进球改精确档位 Top1 / Top3 覆盖（旧大小球结论停用）
     tg1 = pred.get("pred_tg_top1")
@@ -724,25 +838,63 @@ def _section3_attribution(review: sqlite3.Row, attribution: Optional[Dict[str, A
     if not attribution or not attribution.get("attributions"):
         s += "\n> ⚠️ 无归因数据（先运行 A3 attribution_engine --collect --write 或本脚本自动补算）\n"
     else:
-        attrs = sorted(attribution["attributions"], key=lambda a: a["weight"], reverse=True)
-        s += "\n### 归因权重排序\n\n"
-        s += "| 排名 | 归因类型 | 权重 | 核心说明 |\n|:----:|---------|:----:|---------|\n"
-        for i, a in enumerate(attrs, 1):
-            s += f"| {i} | {a['type']} | {a['weight']:.1f}% | {a.get('description','')} |\n"
-        s += "\n### 详细归因分析\n"
-        for i, a in enumerate(attrs, 1):
-            s += f"\n#### {i}. {a['type']}（权重 {a['weight']:.1f}%）\n\n"
-            s += f"**描述**：{a.get('description','')}\n\n"
-            ev = a.get("evidence") or {}
-            if ev:
-                s += "**证据**：\n"
-                for k, v in ev.items():
-                    try:
-                        v_str = json.dumps(v, ensure_ascii=False, default=str)
-                    except (TypeError, ValueError):
-                        v_str = str(v)
-                    s += f"- {k}: {v_str}\n"
-            s += "\n"
+        # C-20261021-170：⑱ 边界二 caveat 强制注记（v2.0 机器可读 + 文案层固定渲染）
+        s += ("\n> 本归因为**已知维度内的最强解释**，不等同于比赛真实根因；权重为命中维度间的相对分配，"
+              "未覆盖维度（如战术调整、临场密集丢球时段、裁判尺度等）不参与权重计算。"
+              "单场猜错≠模型坏——仅同类样本连续方向一致残差才考虑系统性调整。\n")
+        channels = attribution.get("channels")
+        if channels:
+            # v2.0 通道×桶矩阵渲染
+            s += "\n### 通道 × 桶 归因矩阵\n\n"
+            s += "| 通道 | 主归因桶 | 最强证据维度 | 可信度 |\n|:----:|:--------:|-------------|:------:|\n"
+            for ch in ("WDL", "TG", "Score", "Handicap"):
+                c = channels.get(ch)
+                if c:
+                    s += (f"| {ch} | {c['primary_cause_label']} | {c['primary_type']} "
+                          f"| {c['confidence_level']} 级 |\n")
+                else:
+                    s += f"| {ch} | —（无该通道偏差） | — | — |\n"
+            for ch in ("WDL", "TG", "Score", "Handicap"):
+                c = channels.get(ch)
+                if not c:
+                    continue
+                s += f"\n### {ch} 通道归因明细（主桶：{c['primary_cause_label']}）\n\n"
+                s += "| 归因类型 | 桶 | 权重 | 核心说明 |\n|---------|:--:|:----:|---------|\n"
+                for a in sorted(c["attributions"], key=lambda a: a.get("channel_weight", a["weight"]), reverse=True):
+                    cw = a.get("channel_weight", a["weight"])
+                    s += (f"| {a['type']} | {a.get('bucket_label','—')} | {cw:.1f}% "
+                          f"| {a.get('description','')} |\n")
+                for a in sorted(c["attributions"], key=lambda a: a.get("channel_weight", a["weight"]), reverse=True):
+                    ev = a.get("evidence") or {}
+                    if ev:
+                        s += f"\n**{a['type']} 证据**：\n"
+                        for k, v in ev.items():
+                            try:
+                                v_str = json.dumps(v, ensure_ascii=False, default=str)
+                            except (TypeError, ValueError):
+                                v_str = str(v)
+                            s += f"- {k}: {v_str}\n"
+        else:
+            # v1.x 旧结构 fallback（历史 attribution_json 重渲染兼容）
+            attrs = sorted(attribution["attributions"], key=lambda a: a["weight"], reverse=True)
+            s += "\n### 归因权重排序\n\n"
+            s += "| 排名 | 归因类型 | 权重 | 核心说明 |\n|:----:|---------|:----:|---------|\n"
+            for i, a in enumerate(attrs, 1):
+                s += f"| {i} | {a['type']} | {a['weight']:.1f}% | {a.get('description','')} |\n"
+            s += "\n### 详细归因分析\n"
+            for i, a in enumerate(attrs, 1):
+                s += f"\n#### {i}. {a['type']}（权重 {a['weight']:.1f}%）\n\n"
+                s += f"**描述**：{a.get('description','')}\n\n"
+                ev = a.get("evidence") or {}
+                if ev:
+                    s += "**证据**：\n"
+                    for k, v in ev.items():
+                        try:
+                            v_str = json.dumps(v, ensure_ascii=False, default=str)
+                        except (TypeError, ValueError):
+                            v_str = str(v)
+                        s += f"- {k}: {v_str}\n"
+                s += "\n"
     if conn is not None and pred:
         s += _lambda_chain_review(conn, review, pred)
     return s
@@ -754,6 +906,13 @@ def _section4_quality(review: sqlite3.Row, dq: Dict[str, Any]) -> str:
     for c in dq["coverage"]:
         s += f"| {c['type']} | {c['status']} | {c['note']} |\n"
     s += f"\n**数据质量评分**：{dq['score']} / 1.0\n"
+    if dq.get("odds_audit"):
+        oa = dq["odds_audit"]
+        times = oa.get("snapshot_times") or []
+        s += f"\n**赔率读取审计**：source_keys = {oa.get('source_keys')}；快照 {len(times)} 个"
+        if times:
+            s += f"（{times[0]} → {times[-1]}）"
+        s += "\n"
     if dq["issues"]:
         s += "\n**数据问题说明**：\n"
         for iss in dq["issues"]:
@@ -989,12 +1148,36 @@ def ensure_attribution(conn: sqlite3.Connection, review: sqlite3.Row,
 
 
 # ==================== 汇总页 ====================
+def _dedupe_reviews(reviews: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """同一场物理比赛可能同时存在中文/英文两套 match_id 复盘行（不同预测口径/采集源），
+    C-20261206-001：汇总统计按（联赛+中文主客队名）去重，避免命中率/RPS 重复计数。
+    保留优先级：已回填预测字段且质量分更高者；同分时保留先出现者（保持原有顺序稳定）。
+    """
+    best: Dict[tuple, tuple] = {}
+    for r in reviews:
+        rv = r["review"]
+        key = (rv["league"] or "", rv["home_team"] or "", rv["away_team"] or "")
+        fields = r.get("fields") or {}
+        has_pred = 1 if (fields.get("wdl_correct") is not None
+                         or fields.get("single_rps") is not None) else 0
+        try:
+            dq_score = float((r.get("dq") or {}).get("score") or 0)
+        except (TypeError, ValueError):
+            dq_score = 0.0
+        rank = (has_pred, dq_score)
+        cur = best.get(key)
+        if cur is None or rank > cur[0]:
+            best[key] = (rank, r)
+    return [item[1] for item in best.values()]
+
+
 def build_summary(reviews: List[Dict[str, Any]], output_dir: Path) -> str:
+    reviews = _dedupe_reviews(reviews)
     n = len(reviews)
     ok_wdl = sum(1 for r in reviews if r["fields"].get("wdl_correct") == 1)
     ok_t1 = sum(1 for r in reviews if r["fields"].get("score_top1_hit") == 1)
     ok_t5 = sum(1 for r in reviews if r["fields"].get("score_top5_cover") == 1)
-    ok_hcp = sum(1 for r in reviews if r["fields"].get("hcp_correct") == 1)
+    ok_hcp = sum(1 for r in reviews if r["fields"].get("hcp_correct") == 1 and r["fields"].get("hcp_push") != 1)
     ok_tg1 = sum(1 for r in reviews if r["fields"].get("tg_top1_hit") == 1)
     ok_tg3 = sum(1 for r in reviews if r["fields"].get("tg_top3_cover") == 1)
     alert_rows = [r for r in reviews if r.get("dq", {}).get("alert")]
@@ -1025,9 +1208,10 @@ def build_summary(reviews: List[Dict[str, Any]], output_dir: Path) -> str:
     s += _row("胜平负方向", ok_wdl, sum(1 for r in reviews if r["fields"].get("wdl_correct") is not None))
     s += _row("比分 Top1", ok_t1, sum(1 for r in reviews if r["fields"].get("score_top1_hit") is not None))
     s += _row("比分 Top5 覆盖", ok_t5, sum(1 for r in reviews if r["fields"].get("score_top5_cover") is not None))
-    s += _row("让球", ok_hcp, sum(1 for r in reviews if r["fields"].get("hcp_correct") is not None))
+    s += _row("让球", ok_hcp, sum(1 for r in reviews if r["fields"].get("hcp_correct") is not None and r["fields"].get("hcp_push") != 1))
     s += _row("进球数 Top1", ok_tg1, sum(1 for r in reviews if r["fields"].get("tg_top1_hit") is not None))
     s += _row("进球数 Top3 覆盖", ok_tg3, sum(1 for r in reviews if r["fields"].get("tg_top3_cover") is not None))
+    s += "\n> 让球口径（C-20261214-020）：走水（hcp_push=1）视为**退款**，已从分子与分母剔除；现网历史 `hcp_correct` 未改写。\n"
 
     if rps_vals:
         s += f"\n**平均单场 RPS**：{sum(rps_vals)/len(rps_vals):.4f}（n={len(rps_vals)}）\n"
@@ -1035,12 +1219,36 @@ def build_summary(reviews: List[Dict[str, Any]], output_dir: Path) -> str:
         s += f"**平均单场 LogLoss**：{sum(ll_vals)/len(ll_vals):.4f}（n={len(ll_vals)}）\n"
 
     # 归因主因分布（人工只看结论 → 当日偏差根因聚合）
+    # C-20261021-170：v2.0 按通道×桶聚合；v1.x 旧结构按单主因聚合
     s += "\n---\n\n## 归因主因分布\n\n"
+    has_v2 = any((r.get("attribution") or {}).get("channels") for r in reviews)
+    if has_v2:
+        bucket_counts: Dict[str, Dict[str, int]] = {}
+        for r in reviews:
+            attr = r.get("attribution") or {}
+            labels = attr.get("primary_cause_label") or {}
+            if isinstance(labels, dict):
+                for ch, lb in labels.items():
+                    if lb:
+                        bucket_counts.setdefault(ch, {})
+                        bucket_counts[ch][lb] = bucket_counts[ch].get(lb, 0) + 1
+        for ch in ("WDL", "TG", "Score", "Handicap"):
+            if ch not in bucket_counts:
+                continue
+            s += f"\n**{ch} 通道主归因桶分布**\n\n"
+            s += "| 归因桶 | 场次 | 占比 |\n|--------|:----:|:----:|\n"
+            ch_total = sum(bucket_counts[ch].values())
+            for lb, cnt in sorted(bucket_counts[ch].items(), key=lambda kv: kv[1], reverse=True):
+                s += f"| {lb} | {cnt} | {pct(cnt / ch_total) if ch_total else '—'} |\n"
     cause_counts: Dict[str, int] = {}
     for r in reviews:
         attr = r.get("attribution") or {}
         cause = attr.get("primary_cause", "—") if attr else "—"
+        if isinstance(cause, dict):
+            # v2.0：flatten 最强维度类型作旧式主因展示
+            cause = attr.get("primary_type") or "—"
         cause_counts[cause] = cause_counts.get(cause, 0) + 1
+    s += "\n**跨通道最强证据维度分布**（兼容口径）\n\n"
     s += "| 归因主因 | 场次 | 占比 |\n|---------|:----:|:----:|\n"
     for cause, cnt in sorted(cause_counts.items(), key=lambda kv: kv[1], reverse=True):
         s += f"| {cause} | {cnt} | {pct(cnt / n) if n else '—'} |\n"
@@ -1074,6 +1282,10 @@ def build_summary(reviews: List[Dict[str, Any]], output_dir: Path) -> str:
         link = f"[{mid}]({fname})" if fname else mid
         attr = r.get("attribution") or {}
         primary = attr.get("primary_cause", "—") if attr else "—"
+        if isinstance(primary, dict):
+            # C-20261021-170：v2.0 紧凑格式（通道:桶）
+            labels = attr.get("primary_cause_label") or {}
+            primary = "/".join(f"{ch}:{lb}" for ch, lb in labels.items() if lb) or "—"
         conf = attr.get("confidence_level", "—") if attr else "—"
         wdl_ok = "✅" if r["fields"].get("wdl_correct") == 1 else ("❌" if r["fields"].get("wdl_correct") == 0 else "—")
         dq = r.get("dq", {})
@@ -1186,10 +1398,14 @@ def _fill_review_fields(conn: sqlite3.Connection, match_id: str, fields: Dict[st
     """
     sets, params = [], []
     for col in ("wdl_correct", "score_top1_hit", "score_top5_cover", "hcp_correct",
-                "tg_top1_hit", "tg_top3_cover"):
+                "tg_top1_hit", "tg_top3_cover", "hcp_push"):
         if fields.get(col) is not None:
             sets.append(f"{col}=?")
             params.append(int(fields[col]))
+    # G12：pred_hcp 为 TEXT，单独追加
+    if fields.get("pred_hcp"):
+        sets.append("pred_hcp=?")
+        params.append(fields["pred_hcp"])
     for col in ("single_rps", "single_logloss"):
         v = fields.get(col)
         if v is not None and not math.isnan(v):
@@ -1270,23 +1486,49 @@ def _resolve_stat500(conn: sqlite3.Connection, match_id: str,
     if not m:
         return None
     date = m.group(1)
-    rh, ra = _norm_en_team(m.group(2)), _norm_en_team(m.group(3))
+    home_raw, away_raw = m.group(2), m.group(3)
+    # C-20261203-002/003：复盘 match_id 多为中文队名，旧逻辑只做英文 token 交集 → 恒 miss。
+    # 现三级回退：①中文列精确（500 侧同源中文名）②中文→英文后再 token ③英文原样 token；
+    # 日期允许 ±2 天漂移（时区/跨日开赛），仍要求唯一最高分。
+    try:
+        from attribution_engine import _cn_to_en_team
+        home_en = _cn_to_en_team(home_raw) or home_raw
+        away_en = _cn_to_en_team(away_raw) or away_raw
+    except Exception:
+        home_en, away_en = home_raw, away_raw
+    rh, ra = _norm_en_team(home_en), _norm_en_team(away_en)
+    dates = [date]
+    try:
+        d0 = datetime.strptime(date, "%Y-%m-%d")
+        for delta in (1, -1, 2, -2):
+            dates.append((d0 + timedelta(days=delta)).strftime("%Y-%m-%d"))
+    except ValueError:
+        pass
     best = None
     best_score = second = 0
-    for (cand_mid,) in conn.execute(
-            "SELECT match_id FROM odds500_match WHERE match_date=?", (date,)):
-        cm = re.match(r"^(\d{4}-\d{2}-\d{2})_(.+?)_(.+)$", cand_mid or "")
-        if not cm:
-            continue
-        ho = len(rh & _norm_en_team(cm.group(2)))
-        ao = len(ra & _norm_en_team(cm.group(3)))
-        if ho < 1 or ao < 1:
-            continue
-        score = ho + ao
-        if score > best_score:
-            second, best_score, best = best_score, score, cand_mid
-        elif score > second:
-            second = score
+    for cand_date in dates:
+        for cand in conn.execute(
+                "SELECT match_id, home_team_cn, away_team_cn FROM odds500_match WHERE match_date=?",
+                (cand_date,)):
+            cand_mid = cand["match_id"]
+            if cand["home_team_cn"] == home_raw and cand["away_team_cn"] == away_raw:
+                row = conn.execute("SELECT * FROM odds500_stat WHERE match_id=?", (cand_mid,)).fetchone()
+                if row:
+                    if logger:
+                        logger.info(f"[{match_id}] 500 stat 经中文队名+日期窗口命中 {cand_mid}")
+                    return row
+            cm = re.match(r"^(\d{4}-\d{2}-\d{2})_(.+?)_(.+)$", cand_mid or "")
+            if not cm:
+                continue
+            ho = len(rh & _norm_en_team(cm.group(2)))
+            ao = len(ra & _norm_en_team(cm.group(3)))
+            if ho < 1 or ao < 1:
+                continue
+            score = ho + ao
+            if score > best_score:
+                second, best_score, best = best_score, score, cand_mid
+            elif score > second:
+                second = score
     if best and best_score > second:
         row = conn.execute("SELECT * FROM odds500_stat WHERE match_id=?", (best,)).fetchone()
         if row and logger:

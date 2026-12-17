@@ -39,6 +39,7 @@ from tg_calibration_shadow_eval import (  # noqa: E402
     paired_t_test,
     rps_8bucket,
 )
+from model_anchors import SEGMENTS, SEGMENT_LABELS, segment_of  # noqa: E402  # SSOT（C-235）
 
 DB_PATH = PROJECT_DIR / "data" / "odds.db"
 REPORT_DIR = PROJECT_DIR / "reports"
@@ -48,6 +49,44 @@ JSONL_FILES = {
     "tg_calib": "tg_calib_shadow.jsonl",
     "tg_wodds": "tg_wodds_shadow.jsonl",
 }
+
+
+# ============================================================
+# N2 桥接：中英文队名映射（C-20261019-150）
+# ============================================================
+def _norm(s: Any) -> str:
+    return " ".join(str(s or "").split()).strip().lower()
+
+
+def build_en2cn(conn: sqlite3.Connection) -> Dict[str, str]:
+    """英文队名 → 中文队名（team_mapping 优先，odds500_match 兜底）。"""
+    en2cn: Dict[str, str] = {}
+    for r in conn.execute("SELECT original_name, standard_name FROM team_mapping"):
+        if r[1]:
+            en2cn.setdefault(_norm(r[0]), r[1])
+    for r in conn.execute(
+        "SELECT home_team_en, home_team_cn, away_team_en, away_team_cn FROM odds500_match"
+    ):
+        if r[1]:
+            en2cn.setdefault(_norm(r[0]), r[1])
+        if r[3]:
+            en2cn.setdefault(_norm(r[2]), r[3])
+    return en2cn
+
+
+def _parse_match_id(mid: str) -> Optional[Tuple[str, str, str]]:
+    """match_id 形态：YYYY-MM-DD_home_away；home/away 可能含下划线，故只切前两刀。"""
+    parts = str(mid or "").split("_", 2)
+    if len(parts) != 3:
+        return None
+    return parts[0], parts[1], parts[2]
+
+
+def _to_cn(name: str, en2cn: Dict[str, str]) -> str:
+    """若 name 为英文则映射为中文；已是中文或映射失败则原样返回。"""
+    if any("\u4e00" <= c <= "\u9fff" for c in name):
+        return name
+    return en2cn.get(_norm(name), name)
 
 
 # ============================================================
@@ -64,17 +103,27 @@ def load_jsonl(name: str) -> Dict[str, dict]:
     return out
 
 
-def load_outcomes(conn: sqlite3.Connection) -> Dict[str, dict]:
-    """match_id -> {actual_score, actual_tg}；post_match_review 为主，matches 补 TG。"""
+def load_outcomes(conn: sqlite3.Connection) -> Tuple[Dict[str, dict], Dict[Tuple[str, str, str], dict]]:
+    """match_id -> {actual_score, actual_tg}；post_match_review 为主，matches 补 TG。
+
+    额外返回 team_key 索引：(match_date, home_team_cn, away_team_cn) -> outcome，
+    用于 jsonl match_id 与 DB match_id 语言不一致时的桥接（C-20261019-150）。
+    """
     out: Dict[str, dict] = {}
+    team_key: Dict[Tuple[str, str, str], dict] = {}
     for r in conn.execute(
-        "SELECT match_id, actual_score, actual_tg FROM post_match_review "
+        "SELECT match_id, actual_score, actual_tg, match_date, home_team, away_team "
+        "FROM post_match_review "
         "WHERE actual_score IS NOT NULL OR actual_tg IS NOT NULL"
     ):
-        out[r[0]] = {"actual_score": r[1], "actual_tg": r[2]}
+        oc = {"actual_score": r[1], "actual_tg": r[2]}
+        out[r[0]] = oc
+        if r[3] and r[4] and r[5]:
+            team_key[(r[3], r[4], r[5])] = oc
     # 补 actual_tg（matches.actual_total_goals），不覆盖已有值
     for r in conn.execute(
-        "SELECT match_id, actual_score, actual_total_goals FROM matches "
+        "SELECT match_id, actual_score, actual_total_goals, match_date, home_team, away_team "
+        "FROM matches "
         "WHERE actual_total_goals IS NOT NULL"
     ):
         cur = out.setdefault(r[0], {"actual_score": None, "actual_tg": None})
@@ -82,7 +131,28 @@ def load_outcomes(conn: sqlite3.Connection) -> Dict[str, dict]:
             cur["actual_tg"] = r[2]
         if cur.get("actual_score") is None and r[1]:
             cur["actual_score"] = r[1]
-    return out
+        if r[3] and r[4] and r[5]:
+            team_key.setdefault((r[3], r[4], r[5]), cur)
+    return out, team_key
+
+
+def find_outcome(
+    mid: str,
+    outcomes: Dict[str, dict],
+    team_key: Dict[Tuple[str, str, str], dict],
+    en2cn: Dict[str, str],
+) -> Optional[dict]:
+    """先按 match_id 直匹；失败则解析 date_home_away，统一中文后按 team_key 桥接。"""
+    oc = outcomes.get(mid)
+    if oc is not None:
+        return oc
+    parsed = _parse_match_id(mid)
+    if not parsed:
+        return None
+    date, home, away = parsed
+    home_cn = _to_cn(home, en2cn)
+    away_cn = _to_cn(away, en2cn)
+    return team_key.get((date, home_cn, away_cn))
 
 
 def parse_score(s: str) -> Optional[Tuple[int, int]]:
@@ -124,14 +194,18 @@ def score_metrics(top5: List[dict], most_likely: str,
 
 def eval_scores(rows_t006: Dict[str, dict],
                 outcomes: Dict[str, dict],
+                team_key: Dict[Tuple[str, str, str], dict],
+                en2cn: Dict[str, str],
                 league: Optional[str]) -> dict:
     pairs: List[dict] = []
-    excluded = {"v5_error": 0, "no_outcome": 0, "bad_score": 0}
+    excluded = {"v5_error": 0, "no_outcome": 0, "bad_score": 0, "bridged": 0}
 
     for mid, rec in rows_t006.items():
         if league and rec.get("league") != league:
             continue
-        oc = outcomes.get(mid)
+        oc = find_outcome(mid, outcomes, team_key, en2cn)
+        if oc is not None and mid not in outcomes:
+            excluded["bridged"] += 1
         actual = parse_score(oc["actual_score"]) if oc else None
         v5 = rec.get("v5")
         v5_valid = isinstance(v5, dict) and "top5" in v5
@@ -150,6 +224,7 @@ def eval_scores(rows_t006: Dict[str, dict],
             excluded["bad_score"] += 1
             continue
         pairs.append({"match_id": mid, "league": rec.get("league"),
+                      "gen_time": rec.get("gen_time"),
                       "actual": f"{actual[0]}:{actual[1]}", "v4": m4, "v5": m5})
 
     def agg(key: str) -> dict:
@@ -163,8 +238,26 @@ def eval_scores(rows_t006: Dict[str, dict],
             "avg_top1_prob": round(sum(p[key]["top1_prob"] for p in pairs) / n, 4) if n else None,
         }
 
+    # C-235 增量：代际分层（锚点 SSOT=model_anchors；旧聚合读数保持不动）
+    by_segment: Dict[str, dict] = {}
+    for seg in SEGMENTS:
+        sub = [p for p in pairs if segment_of(p.get("gen_time")) == seg]
+        n_s = len(sub)
+        if not n_s:
+            by_segment[seg] = {"n": 0}
+            continue
+        by_segment[seg] = {
+            "n": n_s,
+            "v4_top1": round(100 * sum(p["v4"]["top1"] for p in sub) / n_s, 2),
+            "v5_top1": round(100 * sum(p["v5"]["top1"] for p in sub) / n_s, 2),
+            "v4_top5": round(100 * sum(p["v4"]["top5"] for p in sub) / n_s, 2),
+            "v5_top5": round(100 * sum(p["v5"]["top5"] for p in sub) / n_s, 2),
+        }
+    n_unseg = len(pairs) - sum(d["n"] for d in by_segment.values())
+
     return {"pairs": pairs, "excluded": excluded,
-            "summary_v4": agg("v4"), "summary_v5": agg("v5")}
+            "summary_v4": agg("v4"), "summary_v5": agg("v5"),
+            "by_segment": by_segment, "n_unsegmented": n_unseg}
 
 
 # ============================================================
@@ -188,9 +281,11 @@ def _norm_goals(goals: Dict[str, Any]) -> Optional[Dict[str, float]]:
 
 
 def eval_tg(rows: Dict[str, dict], outcomes: Dict[str, dict],
+            team_key: Dict[Tuple[str, str, str], dict],
+            en2cn: Dict[str, str],
             payload_key: str, league: Optional[str]) -> dict:
     pairs: List[dict] = []
-    excluded = {"no_goals_payload": 0, "no_outcome_tg": 0}
+    excluded = {"no_goals_payload": 0, "no_outcome_tg": 0, "bridged": 0}
 
     for mid, rec in rows.items():
         if league and rec.get("league") != league:
@@ -201,7 +296,9 @@ def eval_tg(rows: Dict[str, dict], outcomes: Dict[str, dict],
             continue
         dist_a = _norm_goals(payload.get("control_goals"))
         dist_b = _norm_goals(payload.get("shadow_goals"))
-        oc = outcomes.get(mid)
+        oc = find_outcome(mid, outcomes, team_key, en2cn)
+        if oc is not None and mid not in outcomes:
+            excluded["bridged"] += 1
         actual_tg = oc.get("actual_tg") if oc else None
         if dist_a is None or dist_b is None:
             excluded["no_goals_payload"] += 1
@@ -223,6 +320,7 @@ def eval_tg(rows: Dict[str, dict], outcomes: Dict[str, dict],
         }
         pairs.append({
             "match_id": mid, "league": rec.get("league"),
+            "gen_time": rec.get("gen_time"),
             "A": a, "B": b,
             "rps_a": rps_8bucket(dist_a, actual_tg),
             "rps_b": rps_8bucket(dist_b, actual_tg),
@@ -284,6 +382,23 @@ def eval_tg(rows: Dict[str, dict], outcomes: Dict[str, dict],
         },
     ]
 
+    # C-235 增量：代际分层（锚点 SSOT=model_anchors；旧聚合读数与门禁保持不动）
+    by_segment: Dict[str, dict] = {}
+    for seg in SEGMENTS:
+        sub = [p for p in pairs if segment_of(p.get("gen_time")) == seg]
+        n_s = len(sub)
+        if not n_s:
+            by_segment[seg] = {"n": 0}
+            continue
+        by_segment[seg] = {
+            "n": n_s,
+            "rps_a": round(sum(p["rps_a"] for p in sub) / n_s, 4),
+            "rps_b": round(sum(p["rps_b"] for p in sub) / n_s, 4),
+            "brier_a": round(sum(p["bri_a"] for p in sub) / n_s, 4),
+            "brier_b": round(sum(p["bri_b"] for p in sub) / n_s, 4),
+        }
+    n_unseg = n - sum(d["n"] for d in by_segment.values())
+
     return {
         "pairs": pairs,
         "excluded": excluded,
@@ -293,6 +408,8 @@ def eval_tg(rows: Dict[str, dict], outcomes: Dict[str, dict],
         "p_brier": round(p_bri, 4),
         "gates": gates,
         "all_gates_passed": all(g["passed"] for g in gates),
+        "by_segment": by_segment,
+        "n_unsegmented": n_unseg,
     }
 
 
@@ -326,7 +443,8 @@ def render_md(result: dict, league: Optional[str]) -> str:
     s += "## 一、比分 v4 vs v5（T-006）\n\n"
     ex = sc["excluded"]
     s += (f"- 配对成功：**{v4['n']}** 场；剔除：v5 缺 TG 八档赔率 {ex['v5_error']} 场、"
-          f"无赛果 {ex['no_outcome']} 场、数据异常 {ex['bad_score']} 场\n")
+          f"无赛果 {ex['no_outcome']} 场、数据异常 {ex['bad_score']} 场"
+          f"（其中桥接命中 {ex['bridged']} 场）\n")
     s += "- 局限：jsonl 只存 top5 比分，无法计算全分布 RPS\n\n"
     s += "| 指标（%） | v4（现生产） | v5（Shadow） | 差值 |\n|---|---:|---:|---:|\n"
     for key, label in [("top1_acc", "Top1 命中"), ("top5_cover", "Top5 覆盖"),
@@ -334,6 +452,22 @@ def render_md(result: dict, league: Optional[str]) -> str:
         s += _row_up(label, v4[key], v5[key])
     s += _row_up("平均 Top1 概率", v4["avg_top1_prob"], v5["avg_top1_prob"], neutral=True)
     s += "\n"
+
+    # C-235 增量：代际分层（旧聚合读数保留在上方作连续性对照，本表不参与任何判定）
+    seg = sc.get("by_segment", {})
+    if seg:
+        s += "### 代际分层（C-235，按 gen_time；锚点 SSOT=scripts/model_anchors.py）\n\n"
+        s += "| 代际段 | n | v4 top1 | v5 top1 | v4 top5 | v5 top5 |\n|---|---:|---:|---:|---:|---:|\n"
+        for seg_id in SEGMENTS:
+            d = seg.get(seg_id, {"n": 0})
+            if not d.get("n"):
+                s += f"| {seg_id} {SEGMENT_LABELS[seg_id]} | 0 | — | — | — | — |\n"
+                continue
+            s += (f"| {seg_id} {SEGMENT_LABELS[seg_id]} | {d['n']} | {d['v4_top1']}% "
+                  f"| {d['v5_top1']}% | {d['v4_top5']}% | {d['v5_top5']}% |\n")
+        if sc.get("n_unsegmented"):
+            s += f"\n（{sc['n_unsegmented']} 场缺 gen_time 未入段）\n"
+        s += "\n"
 
     # ②③ TG
     for tag, title in [("tg_calib", "二、TG λ 校准（control factor=1.0 vs shadow 滚动因子）"),
@@ -346,13 +480,33 @@ def render_md(result: dict, league: Optional[str]) -> str:
         a, b = r["summary_A"], r["summary_B"]
         e = r["excluded"]
         s += (f"- 配对成功：**{a['n']}** 场；剔除：八档缺失 {e['no_goals_payload']} 场、"
-              f"无 actual_tg {e['no_outcome_tg']} 场\n\n")
+              f"无 actual_tg {e['no_outcome_tg']} 场"
+              f"（其中桥接命中 {e['bridged']} 场）\n\n")
         s += "| 指标 | A（control） | B（shadow） | 差值 |\n|---|---:|---:|---:|\n"
         s += _row("RPS（↓好）", a["rps_mean"], b["rps_mean"])
         s += _row("Brier（↓好）", a["brier_mean"], b["brier_mean"])
         s += _row("Logloss（↓好）", a["logloss_mean"], b["logloss_mean"])
         s += _row("ECE（↓好）", a["ece"], b["ece"])
         s += f"\n配对显著性：RPS Δ p={r['p_rps']}，Brier Δ p={r['p_brier']}\n\n"
+
+        # C-235 增量：代际分层（不参与门禁判定；旧聚合读数与三闸门保持不动）
+        seg = r.get("by_segment", {})
+        if seg:
+            s += "### 代际分层（C-235，按 gen_time；锚点 SSOT=scripts/model_anchors.py）\n\n"
+            s += ("| 代际段 | n | RPS A | RPS B | ΔRPS | Brier A | Brier B | ΔBrier |\n"
+                  "|---|---:|---:|---:|---:|---:|---:|---:|\n")
+            for seg_id in SEGMENTS:
+                d = seg.get(seg_id, {"n": 0})
+                if not d.get("n"):
+                    s += f"| {seg_id} {SEGMENT_LABELS[seg_id]} | 0 | — | — | — | — | — | — |\n"
+                    continue
+                s += (f"| {seg_id} {SEGMENT_LABELS[seg_id]} | {d['n']} | {d['rps_a']} "
+                      f"| {d['rps_b']} | {d['rps_b'] - d['rps_a']:+.4f} | {d['brier_a']} "
+                      f"| {d['brier_b']} | {d['brier_b'] - d['brier_a']:+.4f} |\n")
+            if r.get("n_unsegmented"):
+                s += f"\n（{r['n_unsegmented']} 场缺 gen_time 未入段）\n"
+            s += "\n"
+
         s += "### 门禁判定（C-029/041 三闸门，全过才具备切生产候选资格）\n\n"
         for g in r["gates"]:
             mark = "✅" if g["passed"] else "❌"
@@ -375,15 +529,16 @@ def main() -> None:
 
     rows = {k: load_jsonl(v) for k, v in JSONL_FILES.items()}
     conn = sqlite3.connect(str(DB_PATH))
-    outcomes = load_outcomes(conn)
+    outcomes, team_key = load_outcomes(conn)
+    en2cn = build_en2cn(conn)
     conn.close()
 
     result = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "league_filter": args.league,
-        "score": eval_scores(rows["t006"], outcomes, args.league),
-        "tg_calib": eval_tg(rows["tg_calib"], outcomes, "tg_calib", args.league),
-        "tg_wodds": eval_tg(rows["tg_wodds"], outcomes, "tg_wodds", args.league),
+        "score": eval_scores(rows["t006"], outcomes, team_key, en2cn, args.league),
+        "tg_calib": eval_tg(rows["tg_calib"], outcomes, team_key, en2cn, "tg_calib", args.league),
+        "tg_wodds": eval_tg(rows["tg_wodds"], outcomes, team_key, en2cn, "tg_wodds", args.league),
     }
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -404,6 +559,11 @@ def main() -> None:
             print(f"{tag} n={r['summary_A']['n']}: RPS {r['summary_A']['rps_mean']} -> "
                   f"{r['summary_B']['rps_mean']} (p={r['p_rps']}); "
                   f"全闸门={r['all_gates_passed']}")
+            # C-235 增量：S3（A 版代）分层读数，详见 MD 报告分层表
+            s3 = r.get("by_segment", {}).get("S3", {})
+            if s3.get("n"):
+                print(f"  [C-235 分层] S3 A版代 n={s3['n']}: RPS {s3['rps_a']} -> "
+                      f"{s3['rps_b']}; Brier {s3['brier_a']} -> {s3['brier_b']}")
 
 
 if __name__ == "__main__":

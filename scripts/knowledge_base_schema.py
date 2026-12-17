@@ -214,13 +214,21 @@ def parse_attribution(attr: Any) -> Optional[Dict[str, Any]]:
 
 
 def primary_cause(attr: Any) -> Optional[str]:
-    """归因主因：优先 primary_cause 字段，缺失时取 attributions 最高权重 type。"""
+    """归因主因：优先 primary_cause 字段，缺失时取 attributions 最高权重 type。
+
+    C-20261130-001：attribution_engine「⑱-修正案」起 primary_cause 由标量字符串
+    改为按通道 dict（WDL/TG/Score/Handicap）。本函数服务于 WDL 命中率口径，
+    取 WDL 通道；若原样返回 dict，下游 knowledge_iteration 拿它当字典键会抛
+    unhashable type: 'dict'（C-20261105-011 B3 自动扫描挂账的根因）。
+    """
     parsed = parse_attribution(attr)
     if not parsed:
         return None
     cause = parsed.get("primary_cause")
-    if cause:
-        return cause
+    if isinstance(cause, dict):
+        cause = cause.get("WDL")
+    if isinstance(cause, str) and cause.strip():
+        return cause.strip()
     attrs = parsed.get("attributions") or []
     return max(attrs, key=lambda a: float(a.get("weight", 0) or 0)).get("type") if attrs else None
 

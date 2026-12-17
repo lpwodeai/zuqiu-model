@@ -155,6 +155,35 @@ def _lgb_predict_proba(model, X):
 # 当 USE_OPTUNA_BEST_PARAMS=True 时，忽略 config.yaml 中的默认参数
 USE_OPTUNA_BEST_PARAMS = True
 
+def _resolve_model_params(model_type):
+    """C-20261022-184: 返回实际生效的模型参数字典 + source 标注。
+    train_xgboost/train_lightgbm 内部与 logger.log_model_training 共用此函数，
+    确保日志口径与训练行为一致（之前 logger 从 config.yaml 拿假值——config 那套已不被生产消费）。"""
+    if USE_OPTUNA_BEST_PARAMS:
+        if model_type == 'xgboost':
+            params = dict(XGB_OPTUNA_BEST)
+            rounds = XGB_OPTUNA_NUM_ROUNDS
+            source = 'hardcoded_optuna_2026-08-21'
+        else:
+            params = dict(LGB_OPTUNA_BEST)
+            rounds = LGB_OPTUNA_NUM_ROUNDS
+            source = 'hardcoded_optuna_2026-08-21'
+    else:
+        cfg = CONFIG.get('model', {}).get(model_type, {})
+        params = {
+            'objective': 'multi:softprob' if model_type == 'xgboost' else 'multiclass',
+            'num_class': 3,
+            'max_depth': cfg.get('max_depth', 2),
+            'learning_rate': cfg.get('learning_rate', 0.03),
+            'subsample': cfg.get('subsample', 0.6),
+            'colsample_bytree': cfg.get('colsample_bytree', 0.6),
+            'gamma': cfg.get('gamma', 0.5) if model_type == 'xgboost' else None,
+            'num_boost_round': cfg.get('num_boost_round', 100),
+        }
+        rounds = cfg.get('num_boost_round', 100)
+        source = 'config.yaml'
+    return params, rounds, source
+
 XGB_OPTUNA_BEST = {
     'objective': 'multi:softprob',
     'num_class': 3,
@@ -913,6 +942,16 @@ def save_calibration_params(calibration_params, model_name):
 def fit_platt_per_league(y_true, y_proba, leagues, min_samples=20):
     """按联赛拟合 Platt；联赛样本数 < min_samples 时跳过该联赛（降级到全局）。"""
     params = {}
+    # C-20261019-151: 滤掉缺失联赛标签（None/NaN/空串），缺失行走全局 Platt 兜底，
+    # 避免 str 与 float(NaN) 混合数组在 np.unique 排序时 TypeError 崩溃。
+    # 根因：2026-10-15~17 入库的中文轨赛果行 league 列为 NULL，match_type 仍完好。
+    leagues = np.asarray(leagues)
+    valid_mask = np.array([isinstance(x, str) and x.strip() != '' for x in leagues], dtype=bool)
+    y_true = np.asarray(y_true)[valid_mask]
+    y_proba = np.asarray(y_proba)[valid_mask]
+    leagues = leagues[valid_mask]
+    if len(leagues) == 0:
+        return params
     for lg in np.unique(leagues):
         m = leagues == lg
         if int(m.sum()) < min_samples:
@@ -1842,14 +1881,17 @@ def main(incremental=False, version=None):
                                            sample_weights=sample_weights)
     
     if xgb_metrics:
+        _actual, _rounds, _src = _resolve_model_params('xgboost')
         logger.log_model_training(
             model_name='XGBoost',
             params={
-                'max_depth': CONFIG.get('model', {}).get('xgboost', {}).get('max_depth', 2),
-                'learning_rate': CONFIG.get('model', {}).get('xgboost', {}).get('learning_rate', 0.03),
-                'n_estimators': CONFIG.get('model', {}).get('xgboost', {}).get('num_boost_round', 100)
+                'max_depth': _actual.get('max_depth'),
+                'learning_rate': _actual.get('learning_rate'),
+                'num_boost_round': _rounds,
+                'source': _src,
+                **{k: v for k, v in _actual.items() if k not in ('objective', 'num_class', 'eval_metric', 'seed', 'nthread', 'scale_pos_weight')}
             },
-            iteration=CONFIG.get('model', {}).get('xgboost', {}).get('num_boost_round', 100),
+            iteration=_rounds,
             train_loss=xgb_metrics.get('train_log_loss', 0),
             val_loss=xgb_metrics.get('log_loss', 0),
             metrics=xgb_metrics
@@ -1861,14 +1903,17 @@ def main(incremental=False, version=None):
                                             sample_weights=sample_weights)
     
     if lgb_metrics:
+        _actual, _rounds, _src = _resolve_model_params('lightgbm')
         logger.log_model_training(
             model_name='LightGBM',
             params={
-                'max_depth': CONFIG.get('model', {}).get('lightgbm', {}).get('max_depth', 2),
-                'learning_rate': CONFIG.get('model', {}).get('lightgbm', {}).get('learning_rate', 0.03),
-                'n_estimators': CONFIG.get('model', {}).get('lightgbm', {}).get('num_boost_round', 100)
+                'max_depth': _actual.get('max_depth'),
+                'learning_rate': _actual.get('learning_rate'),
+                'num_boost_round': _rounds,
+                'source': _src,
+                **{k: v for k, v in _actual.items() if k not in ('objective', 'num_class', 'metric', 'seed', 'verbose')}
             },
-            iteration=CONFIG.get('model', {}).get('lightgbm', {}).get('num_boost_round', 100),
+            iteration=_rounds,
             train_loss=lgb_metrics.get('train_log_loss', 0),
             val_loss=lgb_metrics.get('log_loss', 0),
             metrics=lgb_metrics
@@ -2553,8 +2598,8 @@ def _archive_training_artifacts(version, brier, accuracy):
             "xgb_model_export_js": "assets\\xgb_model_export.js",
             "lgb_model_export_js": "assets\\lgb_model_export.js",
             "lambda_model_export_js": "assets\\lambda_model_export.js",
-            "xgb_calibration": "assets\\xgb_calibration.json",
-            "lgb_calibration": "assets\\lgb_calibration.json",
+            "xgb_calibration": "assets\\xgboost_calibration.json",
+            "lgb_calibration": "assets\\lightgbm_calibration.json",
             "scaler_params_js": "assets\\feature_scaler_params.js",
         },
         "metrics": {"brier": brier, "accuracy": accuracy},

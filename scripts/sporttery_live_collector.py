@@ -25,9 +25,11 @@ match_id 格式：{YYYY-MM-DD}_{主队}_{客队}（中文名，经 TEAM_NAME_MAP
 from __future__ import annotations
 
 import argparse
+import logging
 import sqlite3
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -37,9 +39,28 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sporttery_sync_to_odds import TEAM_NAME_MAP
 from team_name_mapping import normalize_team_name as _normalize_full
+# 项目级权威中文名（feature_utils/team_names 别名表），保证队名与 matches/score_history 同口径
+from feature_utils import normalize_team_name as _canonical_cn
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "data" / "odds.db"
+
+# 2026-10-31：定时任务没有 stdout 重定向，20:05 那次失败（exit=1）无任何日志可查。
+# 改为自带文件日志（logs/sporttery_live_YYYYMMDD.log）+ 控制台双写，异常带 traceback。
+LOG_DIR = PROJECT_ROOT / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_PATH = LOG_DIR / f"sporttery_live_{datetime.now():%Y%m%d}.log"
+
+logger = logging.getLogger("sporttery_live")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    _fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
+    _fh = logging.FileHandler(LOG_PATH, encoding="utf-8")
+    _fh.setFormatter(_fmt)
+    _sh = logging.StreamHandler(sys.stdout)
+    _sh.setFormatter(_fmt)
+    logger.addHandler(_fh)
+    logger.addHandler(_sh)
 
 BASE_URL = "https://webapi.sporttery.cn/gateway/uniform/football"
 HEADERS = {
@@ -83,22 +104,38 @@ def normalize_team(name: str) -> str:
     name = (name or "").strip()
     if not name:
         return name
-    normalized = _normalize_full(name)
-    if normalized:
-        return normalized
-    return TEAM_NAME_MAP.get(name, name)
+    normalized = _normalize_full(name) or TEAM_NAME_MAP.get(name, name)
+    # 4 级过完再收敛到项目级权威名：team_name_mapping 的标准名与 matches 表口径
+    # 不一致时（如「云达不莱梅」vs「云达不来梅」、「埃尔沃斯堡」vs「埃沃斯堡」），
+    # 统一成 matches/score_history 实际使用的中文名，避免历史表 match_id 分叉
+    return _canonical_cn(normalized) or normalized
 
 
-def http_get_json(url: str) -> dict:
-    r = requests.get(url, headers=HEADERS, timeout=30)
-    return r.json()
+def http_get_json(url: str, retries: int = 3) -> dict | None:
+    """GET JSON，指数退避重试（1s/2s）；超时、连接错误、5xx、JSON 解析失败均重试。
+
+    2026-10-31 故障：20:05 定时任务在 47s 后 exit=1 —— 单次请求 30s 超时抛出未捕获异常，
+    整批 20 场全部中断，且无日志。改为有限重试，最终失败返回 None 由调用方跳过该场。
+    """
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=30)
+            if r.status_code >= 500:
+                raise requests.HTTPError(f"HTTP {r.status_code}")
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            logger.warning("请求失败(%d/%d) %s: %s", attempt, retries, type(e).__name__, str(e)[:120])
+            if attempt == retries:
+                return None
+            time.sleep(2 ** (attempt - 1))
+    return None
 
 
 def fetch_match_list(target_date: str) -> list:
     """获取当日五大联赛「销售中（未开赛）」赛程"""
     d = http_get_json(f"{BASE_URL}/getMatchListV1.qry?clientCode=3001")
-    if d.get("errorCode") != "0":
-        print(f"  ⚠️ 赛程接口失败: {d.get('errorMessage')}")
+    if not d or d.get("errorCode") != "0":
+        logger.warning("赛程接口失败: %s", (d or {}).get("errorMessage"))
         return []
 
     matches = []
@@ -124,7 +161,7 @@ def fetch_match_list(target_date: str) -> list:
 
 
 def fetch_match_bonus(sid: str) -> dict:
-    return http_get_json(f"{BASE_URL}/getFixedBonusV1.qry?clientCode=3001&matchId={sid}")
+    return http_get_json(f"{BASE_URL}/getFixedBonusV1.qry?clientCode=3001&matchId={sid}") or {}
 
 
 def parse_bonus_response(data: dict) -> dict:
@@ -170,10 +207,28 @@ def parse_bonus_response(data: dict) -> dict:
     return result
 
 
+def build_match_id(m: dict, target_date: str) -> str:
+    """match_id 统一按「比赛日」拼接，与 matches 表口径一致（销售日仅兜底）。
+
+    历史问题（2026-10-31 修复）：此前用销售日 target_date 拼 mid，晚场跨日时
+    同一场比赛会在销售日、比赛日两个 key 下各自累积时序，形成分叉
+    （里尔vs朗斯、尼斯vs雷恩、热刺vs水晶宫、AC米兰vs国际米兰等 11 例）。
+    """
+    kickoff = str(m.get("match_date") or "").strip()[:10] or target_date
+    mid = f"{kickoff}_{normalize_team(m['home_team'])}_{normalize_team(m['away_team'])}"
+    # C-20261217-003 (P2a): 观测层——只统计、不拦截、不改键、不改返回值
+    try:
+        from identity_guard import audit_match_id
+        audit_match_id(mid, writer="sporttery_live_collector")
+    except Exception:
+        pass
+    return mid
+
+
 def save_timing(m: dict, target_date: str) -> dict:
     """将解析出的四玩法时序写入四个时序表，返回各玩法新增行数"""
-    mid = f"{target_date}_{normalize_team(m['home_team'])}_{normalize_team(m['away_team'])}"
-    conn = sqlite3.connect(str(DB_PATH))
+    mid = build_match_id(m, target_date)
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)  # 整链特征重算等长写事务并存时，避免 5s 默认超时
     cur = conn.cursor()
     t = m["timing"]
     stats = {"wdl": 0, "hcp": 0, "ttg": 0, "score": 0}
@@ -211,50 +266,65 @@ def save_timing(m: dict, target_date: str) -> dict:
 
 
 def run(date: str, leagues: set, dry_run: bool) -> None:
-    print(f"{'='*68}")
-    print(f"竞彩网当日赛前赔率时序采集 | 日期={date} | 联赛={sorted(leagues) or ['全部']}")
-    print(f"{'='*68}")
+    logger.info("%s", "=" * 68)
+    logger.info("竞彩网当日赛前赔率时序采集 | 日期=%s | 联赛=%s", date, sorted(leagues) or ["全部"])
+    logger.info("%s", "=" * 68)
 
     matches = fetch_match_list(date)
     if leagues:
         matches = [m for m in matches if m["league"] in leagues]
 
-    print(f"📋 当日五大联赛未开赛赛事: {len(matches)} 场")
+    logger.info("📋 当日五大联赛未开赛赛事: %d 场", len(matches))
     if not matches:
-        print("  无待采集赛事")
+        logger.info("  无待采集赛事")
         return
 
     total = {"wdl": 0, "hcp": 0, "ttg": 0, "score": 0}
+    skipped = []
     for i, m in enumerate(matches, 1):
-        print(f"  [{i}/{len(matches)}] {m['match_num']} {m['home_team']} vs {m['away_team']} "
-              f"({m['league']} {m['match_time']})", end=" ")
+        tag = (f"[{i}/{len(matches)}] {m['match_num']} {m['home_team']} vs {m['away_team']} "
+               f"({m['league']} {m['match_time']})")
+        # 2026-10-31 故障修复：单场失败只跳过该场，不再让整批中断
+        try:
+            bonus = fetch_match_bonus(m["sporttery_match_id"])
+            if not bonus or bonus.get("errorCode") != "0":
+                logger.warning("%s ❌ 接口失败，跳过", tag)
+                skipped.append(m["match_num"])
+                continue
 
-        bonus = fetch_match_bonus(m["sporttery_match_id"])
-        if not bonus or bonus.get("errorCode") != "0":
-            print("❌ 接口失败")
-            continue
+            m["timing"] = parse_bonus_response(bonus)
 
-        m["timing"] = parse_bonus_response(bonus)
+            if dry_run:
+                t = m["timing"]
+                logger.info("%s ✅ [dry] WDL:%d HCP:%d TTG:%d CRS:%d | mid=%s", tag,
+                            len(t["wdl_timing"]), len(t["handicap_timing"]),
+                            len(t["total_goals_timing"]), len(t["score_timing"]),
+                            build_match_id(m, date))
+                continue
 
-        if dry_run:
-            t = m["timing"]
-            print(f"✅ [dry] WDL:{len(t['wdl_timing'])} HCP:{len(t['handicap_timing'])} "
-                  f"TTG:{len(t['total_goals_timing'])} CRS:{len(t['score_timing'])}")
-            continue
+            stats = save_timing(m, date)
+            for k in total:
+                total[k] += stats[k]
+            logger.info("%s ✅ 新增 WDL:%d HCP:%d TTG:%d CRS:%d", tag,
+                        stats["wdl"], stats["hcp"], stats["ttg"], stats["score"])
+            time.sleep(0.5)
+        except Exception:
+            logger.error("%s ❌ 异常跳过: %s", tag, traceback.format_exc().splitlines()[-1])
+            skipped.append(m["match_num"])
 
-        stats = save_timing(m, date)
-        for k in total:
-            total[k] += stats[k]
-        print(f"✅ 新增 WDL:{stats['wdl']} HCP:{stats['hcp']} TTG:{stats['ttg']} CRS:{stats['score']}")
-        time.sleep(0.5)
-
-    print(f"{'='*68}")
+    logger.info("%s", "=" * 68)
     if dry_run:
-        print("🔍 试跑完成（未写库）")
+        logger.info("🔍 试跑完成（未写库）")
     else:
-        print(f"🎉 完成: 新增 WDL {total['wdl']} / HCP {total['hcp']} / TTG {total['ttg']} / CRS {total['score']} 行")
-        print(f"💾 写入: {DB_PATH}")
-    print(f"{'='*68}")
+        logger.info("🎉 完成: 新增 WDL %d / HCP %d / TTG %d / CRS %d 行",
+                    total["wdl"], total["hcp"], total["ttg"], total["score"])
+        logger.info("💾 写入: %s", DB_PATH)
+    if skipped:
+        logger.warning("⚠️ 跳过 %d 场: %s", len(skipped), ",".join(skipped))
+    if matches and len(skipped) == len(matches):
+        logger.error("❌ 全部 %d 场均失败，退出码 1（详见 %s）", len(matches), LOG_PATH)
+        sys.exit(1)
+    logger.info("%s", "=" * 68)
 
 
 def main() -> None:
@@ -274,7 +344,13 @@ def main() -> None:
             print(f"⚠️ 未知联赛: {bad}（可选: {list(LEAGUE_IDS)}）")
             sys.exit(1)
 
-    run(args.date, leagues, args.dry_run)
+    try:
+        run(args.date, leagues, args.dry_run)
+    except SystemExit:
+        raise
+    except Exception:
+        logger.error("异常退出: %s", traceback.format_exc())
+        sys.exit(1)
 
 
 if __name__ == "__main__":

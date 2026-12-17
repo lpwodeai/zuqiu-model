@@ -120,13 +120,20 @@ def cleanup():
     # --- odds.db ---
     oc = sqlite3.connect(str(ODDS_DB))
     ocur = oc.cursor()
-    ocur.execute(f"DELETE FROM matches WHERE match_id IN ({q})")
-    print(f"[odds.db] 删除 matches: {ocur.rowcount} 条")
+
+    # 先清 FK 子表（PRAGMA foreign_keys=ON 时 DELETE 父行前必须清空）
     ocur.execute(f"DELETE FROM model_predictions WHERE match_id IN ({q})")
     print(f"[odds.db] 删除 model_predictions: {ocur.rowcount} 条")
-    ocur.execute("DELETE FROM fbref_match_mapping WHERE league='西甲' "
+    for child in ["post_match_review", "ab_test_log", "features"]:
+        ocur.execute(f"DELETE FROM {child} WHERE match_id IN ({q})")
+    ocur.execute(f"DELETE FROM fbref_match_mapping WHERE league='西甲' "
                  "AND season=? AND match_date >= '2026-08-16'", (SEASON_DB,))
     print(f"[odds.db] 删除 fbref_match_mapping: {ocur.rowcount} 条")
+
+    # 最后删父行
+    ocur.execute(f"DELETE FROM matches WHERE match_id IN ({q})")
+    print(f"[odds.db] 删除 matches: {ocur.rowcount} 条")
+
     # 幂等：清掉 4 个 event_id 的旧阵容/球员统计（若存在）
     ev_ids = ", ".join(f"'{m['event_id']}'" for m in MATCHES)
     ocur.execute(f"DELETE FROM match_lineups WHERE fbref_match_id IN ({ev_ids})")

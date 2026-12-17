@@ -15,6 +15,9 @@
   artifact_missing 注册场次>0 但明日报告无 _summary.md / 0 份报告（F4）fatal
   masked_by_regen  20:30 链失败而 23:30 兜底成功（陈旧数据掩盖）    fatal（单列）
   post_match_outage 赛后链连续 4 轮零新复盘+采集失败且 DB 有积压   fatal（C-20261017-132）
+  bias_log_stale     wdl_bias_monitor 日志 > 3 天未更新             fatal（C-20261104-002：检测器自身也需被检测）
+  backup_daily_stale E: daily 快照 > 36h 未更新 / 目录或文件缺失    fatal（C-20261109-011：备份静默断供检测）
+  understat_stale    understat 最新比赛落后权威已赛 > 7 天          fatal（C-20261203-004：既有数据源静默断供）
   self_data_error  看门狗自身 DB 读取失败（不放行）                fatal + exit 2
   观察步骤失败 / 报告数与注册数偏差>0（两者均>0）                   仅看板
   0a-3 SKIP-* / 注册场次=0 空窗                                   正常态
@@ -26,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -69,6 +73,12 @@ SCAN_SCRIPTS = (
     ("scan_duplicate_keys", "scan_duplicate_keys.py"),
     ("scan_backfill_gap", "scan_backfill_gap.py"),   # C-20261022-194：赛果/league 回填缺口
     ("disk_error_scan", "disk_error_scan.py"),       # C-20261024-205：Disk EventID 11 控制器错误（NVMe 不迁移的替代告警）
+    # C-20261105-012：C-062 键卫生（未来键回流 / void 伪历史 / 旧格式改期写入）。
+    # 挂观察清单而非全量采集尾部：采集轮次不固定，看门狗每日固定两跑，防"靠人记得跑"。
+    ("verify_c062_key_hygiene", "verify_c062_key_hygiene.py"),
+    # C-20261105-022b：报告目录完整性（build_log 在、md 缺失 = 外部删除）。
+    # 只读目录遍历，非阻断；孤儿 > 0 仅记观察行（不致命——可能是人为清理/同步冲突）。
+    ("scan_report_orphans", "scan_report_orphans.py"),
 )
 SCAN_TIMEOUT_S = 300   # scan_orphans 单次实测 ~91s（8 表全量），留足余量；超时仅记观察行
 
@@ -115,8 +125,10 @@ def regen_succeeded(result: dict | None) -> bool:
 def observe_failures(result: dict) -> list[str]:
     out = []
     for s in result.get("steps") or []:
-        if s.get("step") in OBSERVE_STEPS and s.get("exit_code") not in chain_alert._OK_EXIT_VALUES:
-            out.append(f"{s['step']} exit={s.get('exit_code')}")
+        if s.get("step") in OBSERVE_STEPS:
+            ec_norm = chain_alert._normalize_exit_code(s.get("exit_code"))
+            if ec_norm not in chain_alert._OK_EXIT_VALUES:
+                out.append(f"{s['step']} exit={ec_norm}")
     return out
 
 
@@ -242,14 +254,160 @@ def check_post_match_outage(
     return None, note + "（未达断供门限）"
 
 
-def run_readonly_scans() -> list[str]:
-    """C-20261022-192：每日只读扫描（非阻断）。
+# ---------------------------------------------------------------------------
+# bias monitor 日志写入年龄检测（C-20261104-002）
+# ---------------------------------------------------------------------------
+
+BIAS_LOG_PATH = None  # 延迟初始化；见 check_bias_log_stale
+
+
+def check_bias_log_stale(
+    base_dir: Path, now: datetime
+) -> tuple[dict | None, str]:
+    """wdl_bias_monitor 日志年龄判定。> 3 天未更新 = fatal。
+
+    检测器自身也需被检测——否则会重演 2026-10-20~11-04 共 16 天断更
+    （wdl_bias_monitor 从未被任何调度触发、日志静默过期但无人发现）。
+    """
+    global BIAS_LOG_PATH
+    if BIAS_LOG_PATH is None:
+        BIAS_LOG_PATH = base_dir / "reports" / "wdl_bias_monitor_log.md"
+
+    today_s = now.strftime("%Y-%m-%d")
+    if not BIAS_LOG_PATH.exists():
+        return dict(
+            key=f"{today_s}:bias_log:missing",
+            title="wdl_bias_monitor 日志文件缺失",
+            body=f"预期 {BIAS_LOG_PATH} 不存在——bias monitor 从未成功运行。"
+                 f"查 PostMatch 管线是否正常（C-20261104-002 挂入的非阻塞子进程）。",
+        ), "bias_log：文件缺失"
+
+    mtime = datetime.fromtimestamp(BIAS_LOG_PATH.stat().st_mtime, tz=now.tzinfo)
+    age_h = (now - mtime).total_seconds() / 3600.0
+    age_d = age_h / 24.0
+
+    note = f"bias_log：最近写入 {mtime.strftime('%m-%d %H:%M')}（{age_d:.1f}d 前）"
+
+    if age_h > 72:  # 3 天
+        return dict(
+            key=f"{today_s}:bias_log:stale",
+            title="wdl_bias_monitor 日志 > 3 天未更新",
+            body=f"最近写入 {mtime.strftime('%Y-%m-%d %H:%M')}，已 {age_d:.1f} 天未刷新。"
+                 f"查 PostMatch 管线是否在运行（它尾部非阻塞启动 monitor），"
+                 f"或 monitor 自身是否报错。",
+        ), note
+
+    return None, note
+
+
+# ---- C-20261109-011: 每日快照新鲜度（备份断供检测） ----
+# C-20260918-030 把 odds.db 移出 DEFAULT_BACKUP_DBS 后，设计为"手工 --db odds 触发"，
+# 但从未有人触发，实际停摆 7 周（末次 2026-09-22）；任务每日返回 0，无人发现。
+# 备份也必须被检测：daily 快照超 36h 未更新 = 断供（36h 容忍 StartWhenAvailable 补跑）。
+BACKUP_DAILY_DIR = Path(r"E:\zuqiu_backups\daily")
+BACKUP_STALE_H = 36.0
+
+
+def check_backup_freshness(now: datetime) -> tuple[dict | None, str]:
+    """odds.db 每日快照新鲜度判定。目录/文件缺失或 > 36h 未更新 = fatal。"""
+    today_s = now.strftime("%Y-%m-%d")
+    if not BACKUP_DAILY_DIR.exists():
+        return dict(
+            key=f"{today_s}:backup_daily:missing_dir",
+            title="E: 每日快照目录不存在",
+            body=f"预期 {BACKUP_DAILY_DIR} 不存在——E: 未挂载，或备份任务从未成功产出。"
+                 f"查 FiveLeagues_DB_Backup 任务与 run_backup.bat（C-20261109-010/011）。",
+        ), "backup_daily：目录缺失"
+
+    snaps = list(BACKUP_DAILY_DIR.glob("odds_*.db"))
+    if not snaps:
+        return dict(
+            key=f"{today_s}:backup_daily:no_file",
+            title="E: 每日快照目录内无 odds_*.db",
+            body=f"{BACKUP_DAILY_DIR} 存在但无任何快照文件——备份任务未产出（C-20261109-010）。",
+        ), "backup_daily：无快照文件"
+
+    latest = max(snaps, key=lambda p: p.stat().st_mtime)
+    mtime = datetime.fromtimestamp(latest.stat().st_mtime, tz=now.tzinfo)
+    age_h = (now - mtime).total_seconds() / 3600.0
+    note = f"backup_daily：最近快照 {latest.name}（{age_h:.1f}h 前）"
+
+    if age_h > BACKUP_STALE_H:
+        return dict(
+            key=f"{today_s}:backup_daily:stale",
+            title=f"odds.db 每日快照已 {age_h:.0f} 小时未更新",
+            body=f"最近快照 {latest.name}（{mtime.strftime('%Y-%m-%d %H:%M')}），"
+                 f"超过 {BACKUP_STALE_H:.0f}h 门限。查 FiveLeagues_DB_Backup 的 "
+                 f"LastTaskResult 与 run_backup.bat 的 exit /b 返回码（C-20261109-010/011）。",
+        ), note
+
+    return None, note
+
+
+# ---- C-20261203-004: understat 数据源新鲜度（既有数据源静默断供检测） ----
+# 2026-11 整月断供：链上 0a-4 每晚报 FAIL，但属非致命观察步，日志 0.8KB 无人看
+# → 球员级 xG/射门归因缺整月。判定口径不用 collected_at（休赛期不写会误报），
+# 而用「understat 最新比赛日期 vs 权威已赛最新日期」的滞后天数，> 7 天即断供。
+UNDERSTAT_STALE_DAYS = 7
+
+
+def check_understat_stale(db_path: Path, now: datetime) -> tuple[dict | None, str]:
+    """understat 最新比赛落后 500 权威已赛 > 7 天 = fatal。"""
+    today_s = now.strftime("%Y-%m-%d")
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        try:
+            u_max = conn.execute(
+                "SELECT MAX(datetime) FROM understat_match_team_stats"
+            ).fetchone()[0]
+            ref_max = conn.execute(
+                "SELECT MAX(match_date) FROM odds500_match WHERE status=5"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+    except Exception as e:
+        return None, f"understat：读取失败 {type(e).__name__}（非阻断）"
+
+    if not ref_max:
+        return None, "understat：无权威已赛日期，跳过"
+    if not u_max:
+        return dict(
+            key=f"{today_s}:understat:empty",
+            title="understat 数据表为空",
+            body="understat_match_team_stats 无任何行——采集器从未成功落库。"
+                 "查 0a-4 步骤日志（collection/final_understat_collector.py）。",
+        ), "understat：表空"
+
+    lag_d = (datetime.strptime(ref_max, "%Y-%m-%d")
+             - datetime.strptime(u_max[:10], "%Y-%m-%d")).days
+    note = f"understat：最新比赛 {u_max[:10]}，落后权威已赛 {lag_d}d"
+
+    if lag_d > UNDERSTAT_STALE_DAYS:
+        return dict(
+            key=f"{today_s}:understat:stale",
+            title=f"understat 数据已落后 {lag_d} 天（断供）",
+            body=f"understat 最新比赛 {u_max}，权威已赛最新 {ref_max}，"
+                 f"超过 {UNDERSTAT_STALE_DAYS} 天门限。链上 0a-4 为非致命观察步，"
+                 f"失败不阻断整链也无人告警（C-20261203-004）。"
+                 f"查 collection/final_understat_collector.py 是否因接口改版返回 HTML。",
+        ), note
+
+    return None, note
+
+
+def run_readonly_scans() -> tuple[list[str], list[dict]]:
+    """C-20261022-192：每日只读扫描。
 
     scan_orphans / scan_duplicate_keys 各自有独立的 exit 语义（前者 FK 保护表非零即
     异常，后者默认恒 0），此处**只采集不裁决**——任何失败/超时/缺脚本都只产出一行
     观察记录，不进入 fatal、不改看门狗退出码，避免"仪器失败拖垮巡检链"。
+
+    C-20261105-016 例外（用户裁决）：`verify_c062_key_hygiene` 的
+    「未来场次键回流 > 0」升级为**条件致命**——未赛且键前缀≠权威日期永远不合法，
+    属唯一真危险场景；历史已赛残留（P2/P4 家族）仍只记观察，不误杀。
     """
     notes = []
+    fatals: list[dict] = []
     for label, fname in SCAN_SCRIPTS:
         path = BASE_DIR / "scripts" / fname
         if not path.exists():
@@ -273,11 +431,24 @@ def run_readonly_scans() -> list[str]:
             # scan_backfill_gap 首行才是主信号（分桶计数+⚠️），末行是 league 计数 → 取首行
             tail = (out_lines[0] if label == "scan_backfill_gap" else out_lines[-1]) if out_lines else (err_lines[-1] if err_lines else "")
             notes.append(f"{label}: exit={proc.returncode} {tail[:160]}")
+            # C-20261105-016：键回流 > 0 = 条件致命（只认「未来场次」口径）
+            if label == "verify_c062_key_hygiene" and proc.returncode != 0:
+                m = re.search(r"脏行=(\d+)", proc.stdout or "")
+                n_dirty = int(m.group(1)) if m else 0
+                if n_dirty > 0:
+                    sample = "；".join(
+                        ln.strip() for ln in out_lines if ln.startswith("('"))[:400]
+                    fatals.append({
+                        "key": "c062_key_regression",
+                        "title": f"未来场次键回流 {n_dirty} 行（C-062 守卫）",
+                        "body": (f"未赛且 fbref 键前缀≠权威日期 = 改期对账再生脏键（C-062 已根治却复发）。"
+                                 f"脏行={n_dirty}。样例：{sample}。处置见 C-190 批 2 / C-20261105-007。"),
+                    })
         except subprocess.TimeoutExpired:
             notes.append(f"{label}: 超时>{SCAN_TIMEOUT_S}s（非阻断）")
         except Exception as e:  # 扫描器自身异常绝不能冒泡到看门狗
             notes.append(f"{label}: 执行异常 {type(e).__name__}（非阻断）")
-    return notes
+    return notes, fatals
 
 
 def run(status_dir: Path, reports_dir: Path, db_path: Path,
@@ -373,6 +544,21 @@ def run(status_dir: Path, reports_dir: Path, db_path: Path,
     if pm_fatal:
         fatal.append(pm_fatal)
 
+    # bias monitor 日志写入年龄检测（C-20261104-002）：检测器自身也需被检测
+    bias_fatal, bias_note = check_bias_log_stale(BASE_DIR, now)
+    if bias_fatal:
+        fatal.append(bias_fatal)
+
+    # odds.db 每日快照新鲜度检测（C-20261109-011）：备份同样会静默断供
+    bak_fatal, bak_note = check_backup_freshness(now)
+    if bak_fatal:
+        fatal.append(bak_fatal)
+
+    # understat 数据源断供检测（C-20261203-004）：0a-4 失败为非致命、易静默
+    us_fatal, us_note = check_understat_stale(db_path, now)
+    if us_fatal:
+        fatal.append(us_fatal)
+
     # 发告警（raise_alert 内置同键去重）
     fired = []
     for item in fatal:
@@ -380,8 +566,14 @@ def run(status_dir: Path, reports_dir: Path, db_path: Path,
                                    source="chain_watchdog"):
             fired.append(item["title"])
 
-    # 每日只读扫描（C-20261022-192）：仅记录，不影响 fatal / 退出码
-    scan_notes = run_readonly_scans()
+    # 每日只读扫描（C-20261022-192）：默认仅记录；C-20261105-016 起
+    # 「未来场次键回流>0」为条件致命（观察行保留，致命条件单列）
+    scan_notes, scan_fatals = run_readonly_scans()
+    for item in scan_fatals:
+        fatal.append(item)
+        if chain_alert.raise_alert("fatal", item["key"], item["title"], item["body"],
+                                   source="chain_watchdog"):
+            fired.append(item["title"])
 
     footer = [
         f"最近巡检: {now.strftime('%Y-%m-%d %H:%M:%S')}（phase={phase}，链日 {date}）",
@@ -391,6 +583,8 @@ def run(status_dir: Path, reports_dir: Path, db_path: Path,
     if artifact_note:
         footer.append(f"- {artifact_note}")
     footer.append(f"- {pm_note}")
+    footer.append(f"- {bak_note}")
+    footer.append(f"- {us_note}")
     for n in scan_notes:
         footer.append(f"- 只读扫描 {n}")
     if observes:

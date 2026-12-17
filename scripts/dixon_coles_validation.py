@@ -47,6 +47,21 @@ def build_odds_data(row):
     }
 
 
+def _league_rho(league, default=-0.30):
+    """C-20261217-007（B4）：诊断 ρ 优先取**生产分联赛表**。
+
+    背景：本脚本原先固定用 rho=-0.30，而生产三条链从不使用该值
+    （LEAGUE_RHO：英超-0.08/西甲-0.12/意甲-0.15/德甲-0.05/法甲-0.10），
+    导致诊断测的 ρ 与线上跑的 ρ 不同、结论可能失真。
+    取不到联赛值时退回 default=-0.30 并保持原行为（仅作兜底，非生产口径）。
+    """
+    try:
+        from prediction_core import LEAGUE_RHO
+    except Exception:
+        return default
+    return LEAGUE_RHO.get(league, default)
+
+
 def compute_wdl(lambda_h, lambda_a, model="poisson", rho=-0.30, pi0=0.1):
     if model == "poisson":
         r = CalcEngine.calc_win_draw_lose_poisson(lambda_h, lambda_a)
@@ -125,7 +140,12 @@ def evaluate(matches, model="poisson", **kwargs):
             odds_data = build_odds_data(row)
             lh_raw, la_raw = CalcEngine.calc_lambda_from_odds(odds_data)
             lh, la, _ = CalcEngine.adjust_lambda_for_mid_score(lh_raw, la_raw, odds_data)
-            w, d, l = compute_wdl(lh, la, model=model, **kwargs)
+            kw = kwargs
+            # C-20261217-007（B4）：rho=None → 按该场 league 取生产分联赛表
+            if model == "dixon_coles" and kwargs.get("rho") is None:
+                kw = dict(kwargs)
+                kw["rho"] = _league_rho(row.get("league"))
+            w, d, l = compute_wdl(lh, la, model=model, **kw)
         except Exception:
             continue
 
@@ -196,11 +216,11 @@ def run_league(conn, league):
     print(f"{'='*72}")
 
     m_pois = evaluate(matches, model="poisson")
-    m_dc = evaluate(matches, model="dixon_coles", rho=-0.30)
+    m_dc = evaluate(matches, model="dixon_coles", rho=None)
     m_zip = evaluate(matches, model="zip", pi0=0.08)
 
     print_row("Poisson (基准)", m_pois)
-    print_row("Dixon-Coles rho=-0.30", m_dc)
+    print_row("Dixon-Coles rho=分联赛表", m_dc)
     print_row("ZIP pi=0.08", m_zip)
 
     if m_pois and m_dc:

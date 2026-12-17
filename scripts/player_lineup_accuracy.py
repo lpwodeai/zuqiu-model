@@ -279,6 +279,14 @@ def main():
     args = parser.parse_args()
 
     conn = sqlite3.connect(args.db)
+    # C-20261202-002：本脚本已由 xi_pred_vs_actual_audit.py --write 接管（新增 source/side 与
+    # UNIQUE(fbref_match_id, source, side)）。检测到新表结构即拒绝运行，避免第二写入源污染台账。
+    _cols = {r[1] for r in conn.execute("PRAGMA table_info(player_xi_accuracy_review)")}
+    if "source" in _cols:
+        print("player_xi_accuracy_review 已由 scripts/xi_pred_vs_actual_audit.py 接管，"
+              "本脚本不再写入（避免双写入源）。请改用新脚本。")
+        conn.close()
+        return 2
     print("加载实际首发 + 比赛列表...")
     starters = load_actual_starters(conn)
     matches = load_matches(conn)

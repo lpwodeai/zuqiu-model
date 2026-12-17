@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -143,6 +144,95 @@ def main() -> int:
         g2_level, g2_txt = "yellow", f"覆盖门调用失败: {type(e).__name__}"
     checks.append({"item": "stat_coverage_gate", "value": g2_txt, "level": g2_level})
     summary.append(f"复盘数据覆盖门 [{g2_level}] {g2_txt}")
+
+    # 6) 关键字段新鲜度门（C-20261025-211：防 league/actual_score 静默断更）
+    #    最近 3 天窗口：actual_score 非空率、league 非空率
+    try:
+        conn = sqlite3.connect(str(DB_PATH))
+        try:
+            cutoff = (date.today() - timedelta(days=3)).isoformat()
+            upper_s = (date.today() - timedelta(days=1)).isoformat()
+            total = conn.execute(
+                "SELECT COUNT(*) FROM matches WHERE match_date >= ? AND match_date <= ?",
+                (cutoff, upper_s)
+            ).fetchone()[0]
+            if total > 0:
+                score_ok = conn.execute(
+                    "SELECT COUNT(*) FROM matches WHERE match_date >= ? AND match_date <= ? "
+                    "AND actual_score IS NOT NULL AND actual_score != ''",
+                    (cutoff, upper_s)
+                ).fetchone()[0]
+                league_ok = conn.execute(
+                    "SELECT COUNT(*) FROM matches WHERE match_date >= ? AND match_date <= ? "
+                    "AND league IS NOT NULL AND league != ''",
+                    (cutoff, upper_s)
+                ).fetchone()[0]
+                score_rate = score_ok / total
+                league_rate = league_ok / total
+                # actual_score: <50% 红 / <80% 黄
+                if score_rate < 0.5:
+                    f_level = "red"
+                elif score_rate < 0.8:
+                    f_level = "yellow"
+                else:
+                    f_level = "green"
+                # league: <70% 红 / <90% 黄
+                if league_rate < 0.7:
+                    l_level = "red"
+                elif league_rate < 0.9:
+                    l_level = "yellow"
+                else:
+                    l_level = "green"
+                f_txt = (f"近3天 {total} 场 | actual_score {score_rate:.0%} [{f_level}] "
+                         f"| league {league_rate:.0%} [{l_level}]")
+                overall_field = "red" if "red" in (f_level, l_level) else (
+                    "yellow" if "yellow" in (f_level, l_level) else "green")
+            else:
+                f_txt, overall_field = "近3天无比赛", "green"
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001
+        f_txt, overall_field = f"字段新鲜度门调用失败: {type(e).__name__}", "yellow"
+    checks.append({"item": "field_freshness", "value": f_txt, "level": overall_field})
+    summary.append(f"字段新鲜度门 [{overall_field}] {f_txt}")
+
+    # 7) 计划任务存活门（C-20261025-211：防关键任务被 Disabled 后无人知）
+    try:
+        import subprocess
+        critical_tasks = [
+            r"\SoccerModel_PostMatchReview",
+            r"\SoccerModel_SportteryResult",
+            r"\SoccerModel_ReliabilityGate",
+            r"\SportteryLiveCollector",
+        ]
+        task_status = {}
+        for tn in critical_tasks:
+            p = subprocess.run(
+                ["schtasks", "/Query", "/TN", tn, "/FO", "LIST"],
+                capture_output=True, text=True, timeout=15
+            )
+            if p.returncode != 0:
+                task_status[tn] = "missing"
+                continue
+            for line in p.stdout.splitlines():
+                if line.strip().startswith("Status:"):
+                    task_status[tn] = line.split(":", 1)[1].strip()
+                    break
+        disabled = [t for t, s in task_status.items() if s == "Disabled"]
+        missing = [t for t, s in task_status.items() if s == "missing"]
+        if disabled:
+            t_level = "red"
+            t_txt = f"关键任务被禁用: {', '.join(disabled)}"
+        elif missing:
+            t_level = "yellow"
+            t_txt = f"关键任务未注册: {', '.join(missing)}"
+        else:
+            t_level = "green"
+            t_txt = f"{len(critical_tasks)} 个关键任务全部 Ready"
+    except Exception as e:  # noqa: BLE001
+        t_level, t_txt = "yellow", f"任务存活门调用失败: {type(e).__name__}"
+    checks.append({"item": "task_alive", "value": t_txt, "level": t_level})
+    summary.append(f"计划任务存活门 [{t_level}] {t_txt}")
 
     overall = "red" if any(c["level"] == "red" for c in checks) else (
         "yellow" if any(c["level"] == "yellow" for c in checks) else "green")

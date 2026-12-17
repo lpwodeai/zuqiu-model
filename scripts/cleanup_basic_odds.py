@@ -64,7 +64,13 @@ def delete_basic_only_matches(basic_only):
         cursor.execute("DELETE FROM handicap_history WHERE match_id = ?", (match_id,))
         cursor.execute("DELETE FROM total_goals_history WHERE match_id = ?", (match_id,))
         cursor.execute("DELETE FROM score_history WHERE match_id = ?", (match_id,))
-        
+
+        # FK 子表（PRAGMA foreign_keys=ON 时 DELETE 父行前必须清空）
+        cursor.execute("DELETE FROM model_predictions WHERE match_id = ?", (match_id,))
+        cursor.execute("DELETE FROM post_match_review WHERE match_id = ?", (match_id,))
+        cursor.execute("DELETE FROM ab_test_log WHERE match_id = ?", (match_id,))
+        cursor.execute("DELETE FROM features WHERE match_id = ?", (match_id,))
+
         # 删除比赛记录
         cursor.execute("DELETE FROM matches WHERE match_id = ?", (match_id,))
         

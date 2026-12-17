@@ -54,9 +54,13 @@ def count_gaps(conn: sqlite3.Connection):
     """返回 (gaps_by_date, total)。gaps_by_date: [(date_str, n), ...] 升序。"""
     hi = (date.today() - timedelta(days=GRACE_DAYS)).isoformat()
     lo = (date.today() - timedelta(days=WINDOW_DAYS)).isoformat()
+    # C-20261214-001（C-190 批 1b D8）：日期口径列优先——EN 键前缀可能比真实比赛日 +1 天，
+    # 用前缀会把缺口归到错误日期并错判窗口；列缺失才回退前缀（与 match_identity.canonical_date 同口径）。
     rows = conn.execute(
-        "SELECT substr(m.match_id,1,10) d, COUNT(*) FROM odds500_match m "
-        "WHERE m.status='5' AND substr(m.match_id,1,10) BETWEEN ? AND ? "
+        "SELECT COALESCE(NULLIF(substr(m.match_date,1,10),''), substr(m.match_id,1,10)) d, "
+        "COUNT(*) FROM odds500_match m "
+        "WHERE m.status='5' AND COALESCE(NULLIF(substr(m.match_date,1,10),''), "
+        "substr(m.match_id,1,10)) BETWEEN ? AND ? "
         "AND NOT EXISTS (SELECT 1 FROM odds500_stat s WHERE s.match_id=m.match_id) "
         "GROUP BY d ORDER BY d", (lo, hi)).fetchall()
     return rows, sum(n for _, n in rows)
@@ -66,13 +70,40 @@ def run_coverage() -> dict:
     conn = _ro_conn()
     try:
         by_date, total = count_gaps(conn)
+        # 仅统计"当天确有完赛"的日期，避免无赛事日被误判为复盘停更
+        finished_days = {r[0] for r in conn.execute(
+            "SELECT DISTINCT match_date FROM odds500_match WHERE status='5' "
+            "AND match_date >= ? AND match_date < ?",
+            ((date.today() - timedelta(days=3)).isoformat(),
+             date.today().isoformat())).fetchall()}
     finally:
         conn.close()
     known = _known_gaps().get("odds500_stat")
+    # C-20261025-211：post_match 产出量检查——防复盘报告连续停更无人知
+    post_match_dir = BASE / "docs" / "post_match"
+    today = date.today()
+    recent_reports = 0
+    gap_days = 0
+    for i in range(1, 4):  # 最近 3 天（不含今天，今天可能还没跑完）
+        d_obj = today - timedelta(days=i)
+        if d_obj.isoformat() not in finished_days:
+            continue  # 当天无完赛，天然无复盘，不计入停更
+        d = d_obj.strftime("%Y%m%d")
+        day_dir = post_match_dir / d
+        if day_dir.exists():
+            n = len(list(day_dir.glob("*复盘.md")))
+            recent_reports += n
+            if n == 0:
+                gap_days += 1
+        else:
+            gap_days += 1
+    post_match_alert = gap_days >= 3  # 连续 3 天无复盘 → 告警
     return {"mode": "coverage", "window_days": WINDOW_DAYS, "grace_days": GRACE_DAYS,
             "total_gaps": total, "by_date": by_date,
             "known_gap": known,
-            "alert": total > 0 and not known}
+            "post_match_recent_reports": recent_reports,
+            "post_match_gap_days": gap_days,
+            "alert": (total > 0 and not known) or post_match_alert}
 
 
 def run_probe(timeout: int = 20) -> dict:
@@ -145,6 +176,13 @@ def main() -> int:
                   f"摘除条件: {known.get('remove_on', '未注明')}")
         if not r["total_gaps"]:
             print("  ✅ 30 天窗口零缺口")
+        # C-20261025-211：post_match 产出量
+        pm_reports = r.get("post_match_recent_reports", 0)
+        pm_gap = r.get("post_match_gap_days", 0)
+        pm_mark = "🔴" if pm_gap >= 3 else ("🟡" if pm_gap >= 1 else "✅")
+        print(f"  {pm_mark} 近3天复盘产出: {pm_reports} 份（空窗 {pm_gap} 天）")
+        if pm_gap >= 3:
+            print("     → 复盘停更！检查 PostMatchReview 任务 + actual_score 填充率")
         print("修复: 人工刷 Cookie → final_500_collector --pages stat 回补 → 重生成复盘（C-105 runbook）")
     else:
         if r.get("blocked") is True:

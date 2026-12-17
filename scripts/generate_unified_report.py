@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import sqlite3
 import statistics
+from collections import Counter as _Counter
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
@@ -36,6 +38,16 @@ try:
     from feature_utils import normalize_team_name as _normalize_team_name
 except Exception:  # 特征库/依赖缺失时回退原样，不阻断报告生成
     _normalize_team_name = lambda s: s
+
+# C-20261021-176 B1: CN 名 → canonical EN 解析器（P2/P4 迁移同源 team_names），
+# discover 链禁止 CN 占位进 match_id（幻影键回流根因修复）。
+try:
+    from team_names import normalize_team_name as _resolve_canonical_en
+except Exception:
+    _resolve_canonical_en = None
+
+# C-20261021-176 B1: discover 阶段因 EN 名无法解析而 skip 的场次台账（宁漏一场不造 CN 键）
+_DISCOVER_SKIPS = []
 
 # wdl_history 口径归一化（C-20260918-052）：
 # feature_utils.normalize_team_name 是纯精确映射，无法处理
@@ -305,11 +317,17 @@ def discover_matches(conn, start_date, end_date, leagues=None, played_only=False
     played_only=True ：已赛(status IN (2,5))，供历史补生成回放（用已入库赔率+特征）。
     """
     if played_only:
+        # C-20261026-223 重写：replay 条件从"脆弱的 status/actual_score 双判据"
+        # 改为"有预测行 OR 开球已过（C-213 北京口径）"——status 会过期（500.com
+        # 晚更）、actual_score 有空串不匹配（'' != '' 自指失效），均为脆字段；
+        # model_predictions 是最可靠的"已生成过赛前预测"锚点；开球已过判定用
+        # C-213 裁定的北京日期+北京时刻直拼，与 production discover 口径一致。
+        # ——只改 replay 分支（L319-325），生产 played_only=False 分支 L327 一行不动
         status_cond = (
-            "status IN (2,5) OR EXISTS ("
-            " SELECT 1 FROM matches m WHERE m.match_id = odds500_match.match_id"
-            "  AND m.actual_score IS NOT NULL AND m.actual_score != ''"
-            ")"
+            "EXISTS (SELECT 1 FROM model_predictions mp "
+            " WHERE mp.match_id = odds500_match.match_id)"
+            " OR datetime(match_date || ' ' || match_time) "
+            "   <= datetime('now', 'localtime')"
         )
     else:
         status_cond = "status = 1"
@@ -337,25 +355,48 @@ def discover_matches(conn, start_date, end_date, leagues=None, played_only=False
         d = dict(r)
         d["home_team_en"] = (d.get("home_team_en") or "").strip()
         d["away_team_en"] = (d.get("away_team_en") or "").strip()
-        # 队名若为中文残留（部分升班马无英文），回退到中文名占位
+        # C-20261021-176 B1: EN 名缺失/含中文残留时走映射表解析 canonical_en
+        # （P2/P4 迁移同源），禁止中文名占位（幻影键回流根因①）；
+        # 解析失败整场 skip + 台账日志——宁漏一场报告，不造 CN 幻影键。
         if not d["home_team_en"] or any("\u4e00" <= ch <= "\u9fff" for ch in d["home_team_en"]):
-            d["home_team_en"] = d["home_team_cn"]
+            _en = _resolve_canonical_en(d["home_team_cn"]) if _resolve_canonical_en else None
+            if not _en:
+                print(f"[CN-SKIP][discover] 主源: 主队 EN 名无法解析 -> 整场跳过 "
+                      f"match_date={d['match_date']} home_cn={d['home_team_cn']} "
+                      f"away_cn={d['away_team_cn']}")
+                _DISCOVER_SKIPS.append(
+                    ("main", d["match_date"], d["home_team_cn"], d["away_team_cn"]))
+                continue
+            d["home_team_en"] = _en
         if not d["away_team_en"] or any("\u4e00" <= ch <= "\u9fff" for ch in d["away_team_en"]):
-            d["away_team_en"] = d["away_team_cn"]
+            _en = _resolve_canonical_en(d["away_team_cn"]) if _resolve_canonical_en else None
+            if not _en:
+                print(f"[CN-SKIP][discover] 主源: 客队 EN 名无法解析 -> 整场跳过 "
+                      f"match_date={d['match_date']} home_cn={d['home_team_cn']} "
+                      f"away_cn={d['away_team_cn']}")
+                _DISCOVER_SKIPS.append(
+                    ("main", d["match_date"], d["home_team_cn"], d["away_team_cn"]))
+                continue
+            d["away_team_en"] = _en
         # C-20261011-047 开球时间守卫（C-20261018-140 改造：不再 skip 丢弃，改标 _frozen
         # 标记——冻结场在主循环走 FROZEN 分支：不重预测（防赛后数据泄漏，C-053 纪律 /
         # pred_ts_valid 门禁），summary 经 load_frozen_row 保留既有赛前预测行。
-        # 解混：500 混搭口径 match_date=欧洲日期 + match_time=北京时刻，直接拼接会把
-        # 次日凌晨场（如皇马 03:00）误判已开球永久跳过；match_time<12:00 视为次日凌晨 +1 天。
+        # C-20261026-212 口径裁定（登记 C-20261026-213）：odds500_match (match_date, match_time) = 北京日期+
+        # 北京时刻（understat UTC 真值对拍 136/137 场 H1 命中，H2 欧洲日期 0 场 / H3 欧
+        # 洲时刻 0 场），直接拼接即真实北京开球时刻；C-140 时代的 match_time<12:00→+1 天
+        # 前提（"match_date=欧洲日期"）被推翻并撤销——该逻辑曾把凌晨场 kickoff 推到次日，
+        # 致午间链对已开球凌晨场判"未开球"不冻结 → live 重算泄漏（C-053 同族），止血撤码。
         if _now is not None:
             try:
-                _ko_date = d['match_date']
-                if d['match_time'] and d['match_time'] < "12:00":
-                    _ko_date = (_dt.strptime(_ko_date, "%Y-%m-%d") + _td(days=1)).strftime("%Y-%m-%d")
-                _ko = _dt.strptime(f"{_ko_date} {d['match_time']}", "%Y-%m-%d %H:%M")
-                if _ko <= _now:
-                    d["_frozen"] = True
-                    d["_kickoff"] = _ko.strftime("%Y-%m-%d %H:%M")
+                if d['match_date'] and d['match_time']:
+                    _ko = _dt.strptime(f"{d['match_date']} {d['match_time']}", "%Y-%m-%d %H:%M")
+                    # C-20261025-210: 无条件写入 _kickoff500（实际北京开球时间），
+                    # 供 build_log.kickoff 与 archive_stale_reports 同名判定统一口径，
+                    # 避免 500 来源(无_kickoff500)与竞彩兜底(_kickoff500)字符串不一致导致漏归档。
+                    d["_kickoff500"] = _ko.strftime("%Y-%m-%d %H:%M")
+                    if _ko <= _now:
+                        d["_frozen"] = True
+                        d["_kickoff"] = d["_kickoff500"]
             except (ValueError, TypeError):
                 pass
         key = (d["match_date"], _normalize_team_for_wdl(d["home_team_cn"]), _normalize_team_for_wdl(d["away_team_cn"]))
@@ -385,13 +426,17 @@ def discover_matches(conn, start_date, end_date, leagues=None, played_only=False
             lg = mtype[:2] if mtype else ""
             h_norm = _normalize_team_for_wdl(home)
             a_norm = _normalize_team_for_wdl(away)
-            # 去重：500.com 用欧洲当地日期（深夜球赛存为前一天），竞彩用北京日期。
-            # 同一场比赛在两表中 match_date 可能差 1 天，按 ±1 天 + 队名匹配去重。
+            # 去重：两表 match_date 均为北京口径（C-20261026-212 对拍裁定：500=北京
+            # 开球日；竞彩=北京销售日，跨日场销售日早于开球日，EN 键另有 +1 天漂移），
+            # 故同一场比赛在两表中 match_date 可能差 1~2 天——按 ±2 天 + 队名匹配去重。
+            # （窗口判定保留、理由订正 C-20261026-215；原"500=欧洲日期"前提已被 C-212 推翻）
+            # C-20261204-001：原窗口 ±1 天与下方 C-20261016-114 注释「实测差 1~2 天」自相
+            # 矛盾，2 天差的跨周场一律漏去重 → 同一场生成两份报告（实测 25 对）。
             dup = False
             for (sd, sh, sa) in seen_keys:
                 if sh == h_norm and sa == a_norm:
                     try:
-                        if abs((_dt.strptime(sd, "%Y-%m-%d") - _dt.strptime(mdate, "%Y-%m-%d")).days) <= 1:
+                        if abs((_dt.strptime(sd, "%Y-%m-%d") - _dt.strptime(mdate, "%Y-%m-%d")).days) <= 2:
                             dup = True
                             break
                     except ValueError:
@@ -400,8 +445,9 @@ def discover_matches(conn, start_date, end_date, leagues=None, played_only=False
                 continue
             key = (mdate, h_norm, a_norm)
             seen_keys.add(key)
-            # C-20261016-114: 兜底场次反查真实 500 fid —— 跨源日期口径不一（竞彩北京日
-            # vs 500 欧洲当地日，实测同一物理场次差 1~2 天且方向不定），discover 日期窗
+            # C-20261016-114: 兜底场次反查真实 500 fid —— 跨源日期口径不一（竞彩
+            # match_date=北京销售日、跨日场早于开球日；500=北京开球日，C-20261026-212
+            # 裁定；实测同一物理场次差 1~2 天且方向不定），discover 日期窗
             # 可能漏掉主源；此前直接拿竞彩中文 match_id 当 fid，load_500_data(m["fid"])
             # 按 fid 查不到 → §八/§九 显示「无数据」（C-20261016-002 遗留）。
             # 按 队名归一 + 日期±2天 反查、取日期最接近者（同对阵队名双重归一已足够防误配），
@@ -424,11 +470,25 @@ def discover_matches(conn, start_date, end_date, leagues=None, played_only=False
                     # 日期+时刻，供表头展示（与主源/主分支报告口径一致）。500 日期与
                     # 竞彩北京日可能差 1~2 天，故单独存为展示字段 _kickoff500，
                     # 不改内部 match_date/match_time（零模型影响）。
+                    # C-20261026-212/213: 与主源守卫同步撤销 match_time<12:00→+1 天——
+                    # 500 (match_date,match_time) 经对拍裁定为北京日期+北京时刻
+                    # （136/137 场 H1），直接拼接即真实北京开球；原 +1 天与主源同错，
+                    # 撤销后主源/兜底 kickoff 字符串仍一致，archive 判定不漏。
                     if _c[3] and _c[4]:
                         _kickoff500 = f"{_c[3]} {_c[4]}"
                     # C-20261016-118: 同步取 500 轮次，修表头「第None轮」（兜底分支原硬编码 round=None）
                     _round500 = _c[5]
                     break
+            # C-20261021-176 B1: 兜底行禁止 CN 占位进 EN 字段（本次事故根因②：
+            # 竞彩兜底行 home_team_en 直落中文 -> CN 幻影键 2026-10-22_莱万特_毕尔巴鄂）。
+            # 映射表解析 canonical_en（P2/P4 同源），失败整场 skip + 台账日志。
+            _fb_home_en = _resolve_canonical_en(home) if _resolve_canonical_en else None
+            _fb_away_en = _resolve_canonical_en(away) if _resolve_canonical_en else None
+            if not _fb_home_en or not _fb_away_en:
+                print(f"[CN-SKIP][discover] 兜底: EN 名无法解析 -> 整场跳过 "
+                      f"match_date={mdate} home={home} away={away}")
+                _DISCOVER_SKIPS.append(("fallback", mdate, home, away))
+                continue
             out.append({
                 "fid": _fid500 if _fid500 else mid,
                 "_sporttery_fallback": True,
@@ -444,8 +504,9 @@ def discover_matches(conn, start_date, end_date, leagues=None, played_only=False
                 # 仅归一报告展示层，matches 写入侧归一属 P2/P4 窗口项，此处不碰。
                 "home_team_cn": _normalize_team_name(home),
                 "away_team_cn": _normalize_team_name(away),
-                "home_team_en": home,   # 无英文名，用中文占位
-                "away_team_en": away,
+                # C-20261021-176 B1: canonical EN（映射表解析），原 CN 占位已禁用
+                "home_team_en": _fb_home_en,
+                "away_team_en": _fb_away_en,
                 "win": 0, "draw": 0, "lost": 0,
                 "handicap": hcp or 0,
                 "pan": None,
@@ -488,26 +549,120 @@ def discover_matches(conn, start_date, end_date, leagues=None, played_only=False
         if sp_rows:
             print(f"[兜底] 竞彩 matches 表补全 {len([r for r in out if r.get('_source')=='sporttery'])} 场（500.com 缺失）")
 
-        # C-20261016-109: 跨源日期归一——500.com 深夜场按欧洲当地日期存前一天，
-        # 报告目录/文件名归一到竞彩北京日期（±1 天 + 队名匹配），防同一物理场次
-        # 在 <date> 与 <date+1> 两个目录重复渲染。仅影响展示层（report_date），
-        # match_date 原始值保留供逻辑/落库使用。
-        sp_date_map = {}
-        for r in sp_rows:
-            sp_date_map[(_normalize_team_for_wdl(r[3]), _normalize_team_for_wdl(r[4]))] = r[2]
+        # C-20261025-210 → C-20261026-215 定稿：report_date 推导终态。
+        # match_date 直传为裁定后正确终态——C-20261026-212 对拍裁定 odds500_match
+        # .match_date=北京开球日（H1 136/137），与竞彩 CN 键同口径，report_date 直传
+        # 即按北京开球日归属报告目录；原"欧洲日期"前提已被推翻（+1 天撤销记录见
+        # C-20261026-213）。跨目录重复的真正根因是竞彩 CN/EN 双键日期不一致（CN 10-25 /
+        # EN 10-26）+ 500 status 翻 5 后兜底走 EN 键行——属键/日期语义统一问题，
+        # 归口 C-190 D 轴统一（窗口 C 执行，本文件不再动逻辑）。
         for d in out:
-            if d.get("_sporttery_fallback"):
-                continue
-            bj = sp_date_map.get((_normalize_team_for_wdl(d["home_team_cn"]),
-                                  _normalize_team_for_wdl(d["away_team_cn"])))
-            if bj and bj != d["match_date"]:
-                try:
-                    if abs((_dt.strptime(bj, "%Y-%m-%d") - _dt.strptime(d["match_date"], "%Y-%m-%d")).days) <= 1:
-                        d["report_date"] = bj
-                except (ValueError, TypeError):
-                    pass
+            d["report_date"] = d["match_date"]
 
     return out
+
+
+def archive_stale_reports(m, report_date_str):
+    """C-20261025-210 方案 C：归档跨目录同名旧报告。
+
+    根治「同一场球落两个日期目录」的产物层问题（数据源 CN/EN 双键日期错位
+    + 500 status 翻 5 后兜底走 EN 键，治本属 C-190）。
+
+    语义：归档旧 + 写新（不是原地覆盖）——新报告落 report_date_str 目录，
+    旧目录的同名报告 move 到 legacy_archive/{旧目录}/（宁漏不删）。
+
+    同名判定三要素（防 G2 双赛误并）：
+      league 相同 + 归一队名对相同 + kickoff 开球时间相同
+    仅队名日期近但开球时间不同 → 双赛/重赛，不归档。
+
+    Args:
+        m: 比赛元数据（含 league, home_team_cn, away_team_cn, match_date, match_time, _kickoff500）
+        report_date_str: 本次报告将落的目录日期（YYYY-MM-DD，如 "2026-10-26"）
+
+    Returns:
+        set: 被归档的旧目录名集合（YYYYMMDD 格式），供 summary 重建参考
+    """
+    from datetime import datetime as _dt, timedelta as _td
+    archived_dirs = set()
+    try:
+        cur_yyyymmdd = report_date_str.replace("-", "")
+        # 扫描 report_date ±1 天的目录
+        base = _dt.strptime(report_date_str, "%Y-%m-%d")
+        scan_dates = [(base + _td(days=delta)).strftime("%Y%m%d")
+                      for delta in (-1, 0, 1)]
+        # 当前场次的判定要素
+        cur_league = m.get("league", "")
+        cur_home = _normalize_team_for_wdl(m.get("home_team_cn", ""))
+        cur_away = _normalize_team_for_wdl(m.get("away_team_cn", ""))
+        cur_kickoff = m.get("_kickoff500") or "{} {}".format(
+            m.get("match_date", ""), m.get("match_time", ""))
+        reports_root = BASE_DIR / "docs" / "prematch_reports"
+        legacy_root = reports_root / "legacy_archive"
+        for ymd in scan_dates:
+            if ymd == cur_yyyymmdd:
+                continue  # 当前目录不扫（新报告会写入这里）
+            day_dir = reports_root / ymd
+            if not day_dir.exists():
+                continue
+            for md_file in day_dir.glob("*.md"):
+                if md_file.name.startswith("_"):
+                    continue  # 跳过 _summary.md / _authority.md
+                # 读对应 build_log
+                log_path = day_dir / (md_file.stem + "_build_log.json")
+                if not log_path.exists():
+                    continue  # 无 build_log 的历史报告保守跳过（手动处理）
+                try:
+                    bl = json.loads(log_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                bl_league = bl.get("league", "")
+                bl_home = _normalize_team_for_wdl(bl.get("home_team", ""))
+                bl_away = _normalize_team_for_wdl(bl.get("away_team", ""))
+                bl_kickoff = bl.get("kickoff", "")
+                # C-20261027-230: 新增 fid 优先匹配
+                # 背景：discover 可能从兜底源拿到错误 match_date → kickoff 也错 →
+                # 三要素不全同归档不到同名报告；fid 是 500.com 全局唯一 ID，不受 match_date 影响
+                # 逻辑：build_log.fid 全同 cur_fid 直接判同名（绕过三要素）；
+                # 任一侧无 fid（竞彩兜底源）→ 退回到原三要素匹配
+                bl_fid = bl.get("fid")
+                cur_fid = m.get("fid")
+                _is_same = False
+                if bl_fid and cur_fid and bl_fid == cur_fid:
+                    _is_same = True  # fid 全同 → 直接归档（最快路径）
+                else:
+                    # 原三要素匹配（C-20261025-210 方案 C）
+                    _is_same = (
+                        bl_league == cur_league
+                        and bl_home == cur_home
+                        and bl_away == cur_away
+                        and bl_kickoff
+                        and bl_kickoff == cur_kickoff
+                    )
+                if _is_same:
+                    # 归档：move 报告 + build_log 到 legacy_archive/{旧目录}/
+                    target_dir = legacy_root / ymd
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    for f in (md_file, log_path):
+                        if f.exists():
+                            try:
+                                f.rename(target_dir / f.name)
+                            except Exception as _e:
+                                print(f"  ⚠️ 归档失败 {f.name}: {_e}")
+                    archived_dirs.add(ymd)
+                    print(f"  📦 归档旧报告: {ymd}/{md_file.name} → legacy_archive/{ymd}/")
+            # 旧目录若有 _summary.md 也一并归档（含已归档场次残留行，会误导；
+            # 下次全量重跑时 write_daily_summary 自动重建）。_authority.md 保留。
+            if ymd in archived_dirs:
+                old_sum = day_dir / "_summary.md"
+                if old_sum.exists():
+                    try:
+                        old_sum.rename(legacy_root / ymd / "_summary.md")
+                    except Exception:
+                        pass
+    except Exception as _e:
+        # 归档失败不阻断报告生成
+        print(f"  ⚠️ archive_stale_reports 异常（已隔离）: {type(_e).__name__}: {_e}")
+    return archived_dirs
 
 
 def filter_ghost_matches(conn, matches, season='26/27', min_gap_days=2):
@@ -1539,7 +1694,7 @@ def _persist_prematch_quality(conn, m, match_date, build_log, quality_items, wdl
         print(f"  ⚠️ 写入 prematch_data_quality 失败: {_e}", file=sys.stderr)
 
 
-def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay=False):
+def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay=False, degraded=False):
     """按 18 章模板渲染单场报告。m=比赛元数据, result=四维预测, extra={500,sofascore}。"""
     home_cn, away_cn = m["home_team_cn"], m["away_team_cn"]
     home_en, away_en = m["home_team_en"], m["away_team_en"]
@@ -1573,9 +1728,16 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
     hp, dp, ap = wdl.get("home_prob"), wdl.get("draw_prob"), wdl.get("away_prob")
     wdl_pred = wdl.get("prediction", "—")
     wdl_method = wdl.get("method", "—")
-    # P1-02: 5 子模型原始输出 + 分歧度
+    # P1-02: 5 子模型原始输出 + 分歧度（C-20261019-157: 三维度 dict 返回）
     sub_models = wdl.get("sub_models") or {}
-    divergence_level, divergence_std, n_sub_models = _sub_model_divergence(sub_models)
+    _div = _sub_model_divergence(sub_models)
+    divergence_level = _div["lvl"]
+    divergence_std = _div["std_mean"]
+    n_sub_models = _div["n_avail"]
+    _div_consensus = _div["consensus"]
+    _div_morph = _div["morph"]
+    _div_entropy = _div["entropy"]
+    _div_outlier = _div["outlier_name"]
 
     # C-20261014-086: 平局高危旗标（与 §一 Stacking 融合行同源 hp/dp/ap；开关只管渲染，影子恒开）
     draw_flag = compute_draw_high_risk_flag(hp, dp, ap)
@@ -1609,6 +1771,45 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
     score_method = score.get("method", "—")
     score_reorder_note = score.get("reorder_note")  # C-20261011-041: WDL 方向族重排注记
     lambda_alert = result.get("lambda_alert")  # P1-13: λ 主客差值告警
+
+    # C-20261101-004: §四 比分 Top5 展示层诚实排序
+    # C-041 会把方向族最大格换到首位，原全网格最大格（多为 1:1）被挤到第 2，
+    # 表格看似按概率降序、实际出现「Top1 概率 < Top2」。此处按概率严格降序展示，
+    # 并用标注列同时标出「全网格最大格」与「方向族最大格」（C-041 口径）。
+    # 约束：top5 集合 / most_likely / 落库 / method 字符串一律不动。
+    def _fam_of(_s):
+        try:
+            _h, _a = str(_s).split(":")[:2]
+            _h, _a = int(_h), int(_a)
+        except (ValueError, TypeError):
+            return None
+        return "win" if _h > _a else ("draw" if _h == _a else "lose")
+
+    def _fam_cn(_f):
+        return {"win": "主胜", "draw": "平局", "lose": "客胜"}.get(_f, "—")
+
+    _has_dir = bool(hp or dp or ap)
+    _wdl_dir = None
+    if _has_dir:
+        _wdl_dir = "win" if (hp or 0) >= max(dp or 0, ap or 0) else (
+            "draw" if (dp or 0) >= (ap or 0) else "lose")
+    _top_sorted = sorted(top_scores, key=lambda s: float(s.get("prob") or 0), reverse=True)
+    _grid_max = _top_sorted[0] if _top_sorted else None
+    _dir_max = top_scores[0] if (top_scores and _has_dir) else None  # C-041 口径：方向族最大格
+    _mono_ok = all(float(_top_sorted[i].get("prob") or 0) >= float(_top_sorted[i + 1].get("prob") or 0)
+                   for i in range(len(_top_sorted[:5]) - 1))
+
+    def _score_tag(_sc):
+        _is_grid = bool(_grid_max) and _sc == _grid_max.get("score")
+        _is_dir = bool(_dir_max) and _sc == _dir_max.get("score")
+        _fam = _fam_cn(_fam_of(_sc))
+        if _is_grid and _is_dir:
+            return "全网格最大格 · {}族（与 WDL 方向一致）".format(_fam)
+        if _is_grid:
+            return "全网格最大格（{}族）".format(_fam)
+        if _is_dir:
+            return "方向族最大格（{}）".format(_fam)
+        return "—"
 
     # 总进球（C-20260921-035：结论=精确进球数 Top1/Top3，不再出大小球结论）
     tg_pred = tg.get("prediction", "—")
@@ -1953,6 +2154,11 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
     # ================= 一、报告头信息 =================
     A("# 赛前预测报告 — {} vs {}".format(home_cn, away_cn))
     A("")
+    if degraded:
+        # C-206: 0a-3 超时降级——复用昨日特征，非当日重算；model_predictions.method 同步打标
+        A("> ⚠️ **DEGRADED_STALE_FEATURES**: 本次预测使用昨日特征（0a-3 特征重算超时降级，C-206）。")
+        A("> 特征未当日刷新，预测仅供参考；该场 model_predictions.method=DEGRADED_STALE_FEATURES。")
+        A("")
     A("> **报告版本**: {}".format(REPORT_VERSION))
     A("> **生成时间**: {}".format(datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")))
     # C-20261016-118: 兜底场次反查 500 轮次失败时降级为「轮次未知」，不再显示「第None轮」
@@ -1991,7 +2197,10 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
     else:
         A("| **总进球 Top1** | **{}** | — | — |".format(tg_pred))
     if top_scores:
-        A("| **最可能比分** | **{}** | {} | — |".format(top_scores[0]["score"], pct(top_scores[0]["prob"])))
+        # C-20261101-004: 明确口径——摘要卡取 C-041 方向族最大格，与 §四 的
+        # 「按概率降序 + 双标注」区分，避免同报告出现两个未加说明的 top1。
+        A("| **最可能比分（方向族口径）** | **{}** | {} | — |".format(
+            top_scores[0]["score"], pct(top_scores[0]["prob"])))
     A("")
     # P1-01: 综合置信度拆解表（基准分 + 扣分项明示）
     A("### 置信度拆解")
@@ -2019,6 +2228,18 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
           "历史检验（C-20261004-007，n=77）显示分歧场跟随模型无统计优势，请对结论保持审慎。".format(
             _vote_total, _maj_votes, _maj_dir, wdl_pred, divergence_std))
         A("")
+    # C-20261215-011 P0-1: EV 价值层方向 != WDL argmax 背离置顶告警（纯披露，零数值影响）
+    try:
+        _maxp_p01 = max(hp, dp, ap)
+        if (rec_dir is not None and rec_type != "AVOID"
+                and rec_dir != wdl_pred and abs(rec_edge or 0) >= 0.02):
+            A("> ⚠️ **方向背离（WDL vs EV 价值层）**：WDL 主判 **{}**（{:.1f}%），"
+              "但 EV/价值层判 **{}** 为 VALUE（价值空间 {:+.1f}%）。二者方向相反，"
+              "硬选 argmax 存在方向风险；请对照 §六 市场对照审慎阅读。".format(
+                  wdl_pred, _maxp_p01 * 100, rec_dir, (rec_edge or 0) * 100))
+            A("")
+    except Exception:
+        pass
     A("### 一句话总结")
     A("")
     # C-20260923-064: 「低估/过热」的判定对象是推荐方向 rec_dir 的 edge（EV 层），而非概率方向 wdl_pred；
@@ -2056,13 +2277,22 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
             "客胜" if _p["lose"] >= _p["draw"] else "平局")
         A("| {} | {} | {} | {} | {} |".format(
             _lbl, pct(_p["win"]), pct(_p["draw"]), pct(_p["lose"]), _sub_pred))
-    # Stacking 融合行
-    A("| **Stacking 融合** | **{}** | **{}** | **{}** | **{}** |".format(
+    # Stacking 融合行（C-20261215-011 P0-3：标签订正为「交付终值」，并披露冷门调整，见下方注）
+    A("| **Stacking 融合（交付终值）** | **{}** | **{}** | **{}** | **{}** |".format(
         pct(hp), pct(dp), pct(ap), wdl_pred))
     A("")
+    # C-20261215-011 P0-3（合并 G20）：该行为交付终值；冷门调整是否触发无法在渲染层可靠判定，
+    # 故用「始终正确」的条件化措辞披露，不臆测单场是否已调整（零依赖、零数值影响）。
+    A("> ℹ️ **口径**：本行「Stacking 融合（交付终值）」为该场**交付概率**；若该场触发冷门调整"
+      "（生产日志标注 `[熔断]`），终值已含调整，此时 Meta 原始值以日志为准（披露缺口见 G20）。")
     A("> 分歧度等级: **{}**（std={:.4f}，可用子模型 {}/{}）".format(
         divergence_level, divergence_std, _sub_total or n_sub_models, len(SUB_MODEL_LABELS)))
-    A("> 阈值: std<0.05 低分歧 / 0.05–0.10 中分歧 / ≥0.10 高分歧；高分歧意味着子模型对结果判断差异显著，建议结合 EV 与抽水分析谨慎决策。")
+    A("> argmax 一致度: **{}**（{}）".format(
+        f"{int(_div_consensus*100)}%" if _div_consensus > 0 else "—", _div_morph))
+    A("> 共识分布熵: **{:.3f}**（Aleatoric 代理，pilot 口径）".format(_div_entropy))
+    if _div_outlier and _div_outlier != "—":
+        A("> 离群模型: **{}**（方法论多样性信号；**描述性统计，不参与置信度扣分、未做判别力检验**）".format(_div_outlier))
+    A("> std = 模型间概率离散度（**描述性统计，不参与置信度扣分**；C-20261020-159 证伪：r=−0.010，无命中判别力）。上行低/中/高仅为展示分档（阈值 0.05/0.10，暂定待 fresh 复测 C-20261019-157）。")
     # C-20261014-086: 平局高危旗标小注（开关默认关；与 §十六/影子共用同一判定，文案逐字冻结）
     if draw_flag_on and draw_flag and draw_flag["flag"]:
         A("> ⚠️ **{}**".format(DRAW_FLAG_TEXT))
@@ -2139,21 +2369,33 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
     # ================= 五、比分 =================
     A("## 四、比分预测 Top5 ({})".format(score_method))
     A("")
-    A("| 排名 | 比分 | 概率 | 累计概率 | 胜平负 |")
-    A("|:----:|------|:----:|:--------:|:------:|")
+    A("| 排名 | 比分 | 概率 | 累计概率 | 胜平负 | 标注 |")
+    A("|:----:|------|:----:|:--------:|:------:|------|")
     cum = 0.0
-    for i, s in enumerate(top_scores[:5], 1):
+    for i, s in enumerate(_top_sorted[:5], 1):
         cum += s["prob"]
         try:
             h, a = map(int, s["score"].split(":"))
             w = "主胜" if h > a else ("平" if h == a else "客胜")
         except Exception:
             w = "—"
-        A("| {} | {} | {} | {} | {} |".format(i, s["score"], pct(s["prob"]), pct(cum), w))
+        A("| {} | {} | {} | {} | {} | {} |".format(
+            i, s["score"], pct(s["prob"]), pct(cum), w, _score_tag(s["score"])))
     if not top_scores:
-        A("| 1 | — | — | — | — |")
+        A("| 1 | — | — | — | — | — |")
     A("")
+    # C-20261101-004: 渲染期自检——排序后 Top5 概率必须严格不增
+    if not _mono_ok:
+        A("> ⚠️ **排序自检**: Top5 概率非单调（渲染层排序异常），请复核 top5 数据")
+        A("")
+    if not _has_dir:
+        A("> ℹ️ **排序口径**: WDL 方向不可用，本表仅按概率降序展示，不标注方向族")
+        A("")
     A("**比分分布特征**: λ主={} λ客={} | 方法: {}".format(fnum(lambda_h), fnum(lambda_a), score_method))
+    A("")
+    # C-20261217-017 (A2): λ 口径声明——本节属"比分侧"，与 §五 非同源
+    A("> 📐 **λ 口径（本节）**: **比分侧 λ**，总量 = `3.6×(1−p平)` 驱动，**不读总进球盘**；"
+      "与 §五「总进球侧 λ」为两套独立口径，**不可互推**。")
     A("")
     # P1-13: λ 主客差值告警展示
     if lambda_alert and lambda_alert.get("triggered"):
@@ -2164,27 +2406,61 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
         A("> 赛后建议：拿真实 xG 数据复核 λ 链路（赔率隐含概率 → WDL/TG 缩放 → 调整后 λ），"
           "确认客场强队 λ 被压低是否合理。")
         A("")
-    # C-20261018-141: 市场 λ 对照行（λ 失衡场自检；展示层只读，零模型/零落库影响）
-    if lambda_alert and lambda_alert.get("triggered"):
-        _tot = (lambda_h + lambda_a) if (
-            isinstance(lambda_h, (int, float)) and isinstance(lambda_a, (int, float))) else None
-        _mlc = _market_lambda_contrast(ih_h, ih_d, ih_a, _tot)
-        if _mlc:
-            _t1 = top_scores[0] if top_scores else {}
-            A("> 📏 **市场 λ 对照（λ 失衡自检）**: 市场去水 WDL（主 {} / 平 {} / 客 {}）在**同总量**（{} 球）下"
-              "二分反演 λ主={} λ客={}（差 {:.2f}，模型差 {:.2f}），泊松同构 Top1 = {}@{}"
-              "（本报告 Top1 = {}@{}）——单格真实频率天花板 ~12%，Top1 概率幅度请对照市场口径阅读；"
-              "λ 差放大根治归 Plan 3（C-20261018-141）".format(
-                  pct(ih_h), pct(ih_d), pct(ih_a), fnum(_tot),
-                  fnum(_mlc["lh"]), fnum(_mlc["la"]),
-                  abs(_mlc["lh"] - _mlc["la"]), abs((lambda_h or 0) - (lambda_a or 0)),
-                  _mlc["top1"], pct(_mlc["top1_prob"]),
-                  _t1.get("score", "—"), pct(_t1.get("prob") or 0)))
-            A("")
-    # C-20261011-041: WDL 方向族重排注记（Top1=族内最大格；网格/边缘/Top5 集合不变）
+    # C-20261018-141 → C-20261026-223: 市场 λ 对照常态展示（数字实算 + 文案分档）
+    # 输入 ih_h/ih_d/ih_a + λ总量 所有场都有，不依赖 λ告警条件；
+    # 文案分档基于 |模型λ差 - 市场λ差|：<0.3 一致 / 0.3~1.2 有分歧 / ≥1.2 自检（λ失衡）
+    # ——禁止无条件写"一致"（C-215 家族教训第七例）
+    _tot = (lambda_h + lambda_a) if (
+        isinstance(lambda_h, (int, float)) and isinstance(lambda_a, (int, float))) else None
+    _mlc = _market_lambda_contrast(ih_h, ih_d, ih_a, _tot)
+    if _mlc:
+        _t1 = top_scores[0] if top_scores else {}
+        _model_diff = abs((lambda_h or 0) - (lambda_a or 0))
+        _mkt_diff = abs(_mlc["lh"] - _mlc["la"])
+        _gap = abs(_model_diff - _mkt_diff)
+        if _gap < 0.3:
+            _qual = "一致"
+            _tail = "模型与市场 λ 差基本对齐"
+        elif _gap < 1.2:
+            _qual = "有分歧·未过线"
+            _tail = "分歧未过 1.2 告警线，供参考"
+        else:
+            _qual = "λ 失衡自检"
+            _tail = ("单格真实频率天花板 ~12%，Top1 概率幅度请对照市场口径阅读；"
+                     "λ 差放大根治归 Plan 3（C-20261018-141）")
+        A("> 📏 **市场 λ 对照（{}）**: 模型 λ主={} λ客={}（差 {:.2f}，总量 {} 球） | "
+          "市场去水 WDL（主 {} / 平 {} / 客 {}）二分反演 λ主={} λ客={}（差 {:.2f}，总量 {} 球）；"
+          "泊松同构 Top1 = {}@{}（本报告方向族 Top1 = {}@{}）——{}".format(
+              _qual,
+              fnum(lambda_h), fnum(lambda_a), _model_diff, fnum(_tot or 0),
+              pct(ih_h), pct(ih_d), pct(ih_a),
+              fnum(_mlc["lh"]), fnum(_mlc["la"]), _mkt_diff,
+              fnum(_mlc["lh"] + _mlc["la"]),
+              _mlc["top1"], pct(_mlc["top1_prob"]),
+              _t1.get("score", "—"), pct(_t1.get("prob") or 0),
+              _tail))
+        A("")
+    # C-20261011-041 → C-20261101-004: 排序口径说明
+    # 本表已按概率严格降序；方向族最大格（C-041 口径）用标注列标出，
+    # 与摘要卡/落库 Score_top1 口径保持一致，二者不再互相打脸。
     if score_reorder_note:
-        A("> ℹ️ **WDL 方向族重排**: {}（C-20261011-041；λ 失衡场重加权后 Top1 概率仍可能虚高，仅供参考）".format(
+        A("> ℹ️ **排序口径**: 本表按概率严格降序展示（C-20261101-004）；标注列同时标出"
+          "「全网格最大格」与「{}族最大格」。摘要卡与落库的『最可能比分（方向族口径）』"
+          "沿用 C-20261011-041，不改本表排序".format(_fam_cn(_wdl_dir) if _has_dir else "WDL 方向"))
+        A("> 重排记录（C-20261011-041，仅影响摘要卡/落库 Top1 口径、不改本表排序）：{}".format(
             score_reorder_note))
+        A("")
+    # C-20261215-014 P0-2: 原始网格 Top5（WDL 重加权/方向族重排前）对照——仅展示，不改交付排序/落库
+    _raw_top5 = score.get("raw_top5") or []
+    if _raw_top5:
+        _raw_desc = "、".join(
+            "{}@{}".format(_ri.get("score", "—"), pct(_ri.get("prob") or 0)) for _ri in _raw_top5[:5])
+        _delivered_set = {_s.get("score") for _s in top_scores}
+        _evicted = [_ri.get("score") for _ri in _raw_top5[:5] if _ri.get("score") not in _delivered_set]
+        A("> 📋 **原始网格 Top5（WDL 重加权/方向族重排前，仅供对照、不改交付）**：{}".format(_raw_desc))
+        if _evicted:
+            A("> 其中 {} 在交付口径（重加权/方向族重排）中被挤出本报告 Top5；仅供审阅，不改排序与落库。".format(
+                "、".join(_evicted)))
         A("")
     A("---")
     A("")
@@ -2214,13 +2490,43 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
         A("")
         _lh = tg.get("lambda_home"); _la = tg.get("lambda_away")
         if _lh is not None and _la is not None:
-            A("> 分析：总进球期望（λ主+λ客）= {:.2f} 球为概率均值，分布峰值（众数）为 **{}**；"
-              "Top3 合计 {} 覆盖近半数可能，其余 5 档概率分散，单场仍以 {} 为首选。".format(
-                  _lh + _la, tg_top3[0]["label"], pct(cum_p), tg_top3[0]["label"]))
+            _top1 = tg_top3[0]
+            _p1 = float(_top1.get("prob") or 0.0)
+            _tie_txt = ""
+            if len(tg_top3) > 1:
+                _p2 = float(tg_top3[1].get("prob") or 0.0)
+                # 前两名差 <0.5 个百分点：视为近似并列，避免把四舍五入后的同值写成唯一众数
+                if _p1 - _p2 < 0.005:
+                    _tie_txt = "，与 {} 近似并列（{} / {}）".format(
+                        tg_top3[1]["label"], pct(_p1), pct(_p2))
+            A("> 分析：λ主+λ客 = {:.2f}（模型参数和，非融合分布均值）；"
+              "分布峰值（众数）为 **{}**{}；Top3 合计 {} 覆盖近半数可能，"
+              "其余 5 档概率分散，单场仍以 {} 为首选。".format(
+                  _lh + _la, _top1["label"], _tie_txt, pct(cum_p), _top1["label"]))
         else:
             A("> 分析：Top3 合计 {}；该场为纯赔率隐含口径（λ 缺失）。".format(pct(cum_p)))
         A("")
         A("**方法**: {}（大小球底层概率仍入库：大球 {}，不作结论）".format(tg_method, pct(tg_over)))
+        # C-20261217-017 (A2): λ 口径声明 + 双向自检（纯展示，不改任何数值）
+        A("")
+        A("> 📐 **λ 口径（本节）**: **总进球侧 λ**，由竞彩总进球 8 档赔率去水反演，"
+          "与 §四「比分侧 λ」为两套独立口径，**不可互推**。")
+        try:
+            if isinstance(lambda_h, (int, float)) and isinstance(lambda_a, (int, float)) \
+                    and _lh is not None and _la is not None:
+                _score_tot = float(lambda_h) + float(lambda_a)
+                _tg_tot = float(_lh) + float(_la)
+                _gap = _tg_tot - _score_tot
+                A("")
+                if abs(_gap) > 0.3:
+                    A("> ⚠️ **λ 双向自检**: 比分侧总量 {:.2f} vs 总进球侧 {:.2f}"
+                      "（差 **{:+.2f}** 球，> 0.3 阈值）。两节 λ 来源不同，"
+                      "**本报告不构成两节之间的互推依据**。".format(_score_tot, _tg_tot, _gap))
+                else:
+                    A("> 📐 **λ 双向自检**: 比分侧总量 {:.2f} vs 总进球侧 {:.2f}"
+                      "（差 {:+.2f} 球，≤ 0.3 阈值，两侧接近）。".format(_score_tot, _tg_tot, _gap))
+        except (TypeError, ValueError):
+            pass
     else:
         A("**进球数预测**: 数据不足（无总进球赔率记录）")
     A("")
@@ -2281,6 +2587,30 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
         A("> 📎 **EV 赔率快照溯源**：赔率来源=竞彩 WDL 尾盘（close） | 快照时间={} | 返还率={} | 抽水率={} | 三向隐含概率和={}".format(
             _snap_time, pct(ev_analysis.payout_rate), pct(ev_analysis.vig), pct(ev_analysis.total_implied)))
         A("")
+
+        # C-20261217-024: 串关理论返还率披露（方向 1 只读测算结论，纯展示、零数值影响、
+        # 不改任何概率/λ/阈值）。目的：把「串关的代价 = 抽水按注数指数放大」显式摊给读者，
+        # 替代曾考虑的「组合风险模型」（已因相关性不成立而不建，见 reports/dir1_parlay_correlation_20261217.md）。
+        A("### 6.3 串关理论返还率（披露）")
+        A("")
+        _pr = num(ev_analysis.payout_rate)
+        if _pr is not None and 0.0 < _pr <= 1.0:
+            A("> 串关返还率 = 单场返还率 ^ 注数（各腿独立、逐腿扣水后相乘）。下表为**透明化披露**，不构成串关建议。")
+            A("")
+            A("| 串关注数 | 理论返还率 | 理论抽水率 | 每 100 元期望回收 |")
+            A("|:---:|:---:|:---:|:---:|")
+            for _n, _label in ((1, "单关"), (2, "2 串 1"), (3, "3 串 1")):
+                _r = _pr ** _n
+                A("| {} | {} | {} | {} 元 |".format(_label, pct(_r, 2), pct(1.0 - _r, 2), fnum(100.0 * _r, 2)))
+            A("")
+            A("> 📐 **为什么只披露抽水、不建组合风险模型**：C-20261217-023 只读测算（本赛季 1,873 场 /"
+              " 同联赛同日 2,672 对）显示，同日同联赛赛果的 Cramér's V = 0.0278（不分联赛 0.0109），"
+              "双客胜偏差仅 −0.79pp；模型误差双判错率 0.2335 vs 独立假设 0.2401（−2.7%）。"
+              "即串关的代价**几乎全部来自抽水按注数指数放大**，而非相关性叠加。")
+            A("")
+        else:
+            A("> ⚠️ 单场返还率缺失，无法推算串关理论返还率。")
+            A("")
         A("---")
         A("")
 
@@ -2567,7 +2897,54 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
         A("|------|:----:|:----:|")
         A("| SofaScore 近5场评分 | {} | {} |".format(fnum(h_rat), fnum(a_rat)))
         A("| 近5场 xG | {} | {} |".format(fnum(h_xg), fnum(a_xg)))
+        # C-20261217-010（P1）：补三项已有特征，用于解释「基本面打平但 λ 大幅偏向」的情形
+        A("| 核心球员 xG 占比 | {} | {} |".format(
+            pct(_sf(sof, "pa_core_xg_share_home", 4), 1), pct(_sf(sof, "pa_core_xg_share_away", 4), 1)))
+        A("| 缺阵影响 | {} | {} |".format(
+            pct(_sf(sof, "pa_missing_impact_home", 4), 1), pct(_sf(sof, "pa_missing_impact_away", 4), 1)))
+        A("| 阵容稳定性 | {} | {} |".format(
+            fnum(_sf(sof, "pa_squad_stability_home", 3)), fnum(_sf(sof, "pa_squad_stability_away", 3))))
         A("| λ (进球期望) | {} | {} |".format(fnum(lambda_h), fnum(lambda_a)))
+        A("")
+        A("> 📐 **口径**：本表为展示层速览（4 项 SofaScore/PA 特征 + λ）。**λ 由 T-006 以赔率反演为主，"
+          "不取自本表评分/xG**；`xGA`（防守期望失球）当前特征集无对应字段，故未列入。")
+        A("")
+
+        # C-20261217-010（P0）：基本面与 λ 方向背离时显式提示，避免报告内「证据与结论」并列而无解释
+        def _num(v):
+            try:
+                _f = float(v)
+                return None if _f != _f else _f
+            except (TypeError, ValueError):
+                return None
+
+        _xh, _xa = _num(h_xg), _num(a_xg)
+        _rh, _ra = _num(h_rat), _num(a_rat)
+        _lh, _la = _num(lambda_h), _num(lambda_a)
+        _lam_d = (_lh - _la) if (_lh is not None and _la is not None) else 0.0
+        _opp = []
+        _cmp = 0
+        if _xh is not None and _xa is not None:
+            _cmp += 1
+            if abs(_xh - _xa) > 0.01 and (_xh - _xa) * _lam_d < 0:
+                _opp.append("近5场 xG")
+        if _rh is not None and _ra is not None:
+            _cmp += 1
+            if abs(_rh - _ra) > 0.01 and (_rh - _ra) * _lam_d < 0:
+                _opp.append("近5场评分")
+        if _opp:
+            _basis_side = "主队" if (_lam_d < 0) else "客队"
+            _lam_side = "客队" if (_lam_d < 0) else "主队"
+            A("> ⚠️ **背离提示**：{} 偏向{}，而 λ 偏向{}（{:.2f} vs {:.2f}，差 {:+.2f}）。"
+              "该落差来自**赔率反演**而非本表特征，**本表不构成对 λ 的解释**；"
+              "判读请结合 §十二 的「缺阵影响 / 核心球员 xG 占比 / 阵容稳定性」三项。".format(
+                  "/".join(_opp), _basis_side, _lam_side,
+                  _lh if _lh is not None else float("nan"),
+                  _la if _la is not None else float("nan"), _lam_d))
+        elif _cmp == 0:
+            A("> ℹ️ **无法判定**：本表基本面特征缺失，未做方向比对。")
+        else:
+            A("> ✅ **方向一致**：基本面特征与 λ 指向同一侧，无背离。")
         A("")
     else:
         A("(无 SofaScore 特征数据)")
@@ -2731,8 +3108,10 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
         risk_labels.append("预测首发仍为 SofaScore 模拟（临场约 1 小时才官方确认），存在突发轮换/赛前临时调整翻车风险。")
     else:
         risk_labels.append("球员预计首发、伤病全部为历史连续性推算，无官方赛前发布会确认，存在突发轮换翻车风险。")
-    if divergence_std >= 0.10:
-        risk_labels.append("多子模型输出高分歧（std={:.3f}），降低本场置信度。".format(divergence_std))
+    # C-20261214-012（G10）: 摘除 divergence_std≥0.10 的"降低本场置信度"标签。
+    # 依据：阈值 0.10 高于同代实测 std 最大值 0.0477（触发率 0.00%，规则从未生效）；
+    # ΔRPS 标记组−未标记组 三档阈值 CI 全含 0，且点估计为负 → 无判别力。
+    # std 字段、分歧度展示行与 compute_confidence_breakdown 入参均保留（仅删此标签）。
     _disp_live_win = num(_ouzhi.get("disp_live_win")) if _ouzhi else None
     if _disp_live_win is not None and _disp_live_win > 0.25:
         risk_labels.append("百家欧指主胜赔率离散度偏高（{:.3f}>0.25），市场观点撕裂，可靠性下降。".format(_disp_live_win))
@@ -2891,9 +3270,17 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
     A("> 报告由 {} 自动生成。".format(Path(__file__).name))
 
     # P0-07: 报告构建日志（分模块状态），供自动化审计与降级定位；随报告同目录写 _build_log.json
+    # C-20261025-210: 新增 kickoff 字段（北京开球日期+时刻），供跨目录同名报告归档判定用
+    # （league + 归一队名 + kickoff 三要素全同才判同名，防 G2 双赛误并）。
+    # C-20261027-230: 新增 fid 字段（500.com 全局唯一比赛 ID），
+    # 作为报告幂等保护的**优先判定键**——不受 discover 错误 match_date 影响
+    # （archive_stale_reports 先比对 fid，全同直接归档；无 fid 时退回三要素）。
+    _kickoff_str = m.get("_kickoff500") or "{} {}".format(match_date, match_time)
     build_log = {
         "match_id": "{}_{}_{}".format(match_date, home_en, away_en),
+        "fid": m.get("fid"),  # C-230: 500.com fid（竞彩兜底源无此键 → None）
         "home_team": home_cn, "away_team": away_cn, "league": league,
+        "kickoff": _kickoff_str,
         "generated_at": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "report_version": REPORT_VERSION,
         "model_version": MODEL_VERSION,
@@ -2964,7 +3351,8 @@ def compute_confidence_breakdown(completeness, model_conf, divergence_std=0.0, n
 
     返回 dict: {score, base, components: [{name, type, value, reason}], explanation}
     - base  = 0.5*completeness + 0.5*model_c （即旧 compute_confidence 输出，保持向后兼容基线）
-    - 扣分项: 子模型分歧度 / 时序赔率快照不足 / 子模型覆盖度不足 / extra_penalty（如跨源冲突）
+    - 扣分项: 时序赔率快照不足 / 子模型覆盖度不足 / extra_penalty（如跨源冲突）；
+      子模型分歧度扣分已废除（C-20261020-159：std 仅展示，不进 deductions）
     - score = clamp(base - sum(deductions), 0, 100)
     - C-20261002-005：wdl_source 三态（jc/fallback_deep/fallback_none）区分「真·竞彩单快照」
       与「竞彩未开盘、500 初盘兜底」，避免把兜底静态初盘误述为时序快照（分值不变，仅文案分档）。
@@ -2982,19 +3370,13 @@ def compute_confidence_breakdown(completeness, model_conf, divergence_std=0.0, n
          "reason": "WDL 主预测方向概率 {}%".format(int(round(model_c)))},
     ]
     deductions = []
-    # 子模型分歧度
-    if divergence_std >= 0.10:
-        d = 5
-        lvl = "高分歧"
-    elif divergence_std >= 0.05:
-        d = 2
-        lvl = "中分歧"
-    else:
-        d = 0
-        lvl = "低分歧"
-    if d:
-        deductions.append({"name": "子模型分歧度", "type": "deduct", "value": -d,
-                           "reason": "{}（std={:.3f}，{}）".format(lvl, divergence_std, lvl)})
+    # 子模型分歧度（C-20261020-159: std 扣分废除，仅保留展示。
+    # n=296 大样本复测（analyze_divergence_md346.py，MD 解析+as-of Elo+join 赛果）证伪：
+    # r(std,命中)=-0.010 零判别力，分档非单调（0.05-0.08=45.7% / 0.08-0.10=60.0% / ≥0.13=30.0%）。
+    # 继续按零判别力指标扣分=误导置信度，故立即废除（不对称原则：执行证伪结论零风险）。
+    # 形态扣分（4:1 -19.0pp p<0.01 / 2:2:1 -10.3pp p<0.05）登记为「待 A 版 fresh 复测」，
+    # 代码不上线；上线前须显式确认与 C-130 分歧闸（推荐降级）不叠加到同一消费者。
+    # 展示口径 lvl 由 _sub_model_divergence 返回（L3089），本函数不再计算/扣分。
     # 时序赔率快照不足（C-20261002-005：按 WDL 来源分档，扣分口径不变）
     if wdl_snap == 0:
         d = 5
@@ -3045,9 +3427,18 @@ SUB_MODEL_LABELS = [
 
 
 def _sub_model_divergence(sub_models):
-    """5 子模型概率分歧度 = 三向概率的标准差均值。返回 (等级, std, 可用模型数)。
+    """5 子模型分歧度三维度（C-20261019-157 实仓重构）。
 
-    等级阈值：<0.05 低 / 0.05~0.10 中 / ≥0.10 高（std 越大说明子模型间分歧越大）。
+    返回 dict:
+      lvl / std_mean / n_avail —— 旧字段，保持调用兼容
+      consensus               —— argmax 一致度（模式票数/5，范围 0.4~1.0）
+      morph                   —— 形态标签（5/5 / 4:1 / 3:2 / 2:2:1 / 2:1:1:1）
+      entropy                 —— 共识分布熵（Aleatoric 代理，pilot 口径）
+      outlier_name            —— 离群模型名（方法论多样性信号）
+
+    阈值说明：0.05/0.10 为经验分档，标注"暂定待 fresh 复测"——
+    n=28 实仓样本的度量排名在噪声带内（CI ±0.4），欧氏距离≈std 的数学等价唯一硬结论。
+    详见 change_log C-20261019-157。
     """
     avail = {}
     for name, _lbl in SUB_MODEL_LABELS:
@@ -3055,12 +3446,41 @@ def _sub_model_divergence(sub_models):
         if p and all(isinstance(p.get(k), (int, float)) for k in ("win", "draw", "lose")):
             avail[name] = [float(p["win"]), float(p["draw"]), float(p["lose"])]
     n = len(avail)
+    # --- 兼容旧调用（L2986 扣分区等），n<2 直接返回 ---
     if n < 2:
-        return "低", 0.0, n
-    stds = [statistics.pstdev([v[i] for v in avail.values()]) for i in range(3)]
-    std = sum(stds) / 3.0
-    lvl = "高" if std >= 0.10 else ("中" if std >= 0.05 else "低")
-    return lvl, std, n
+        return {"lvl": "低", "std_mean": 0.0, "n_avail": n,
+                "consensus": 0.0, "morph": "N/A", "entropy": 0.0, "outlier_name": "—"}
+
+    vs = list(avail.values())  # 列表，长度 n
+    stds = [statistics.pstdev([v[i] for v in vs]) for i in range(3)]
+    std_mean = sum(stds) / 3.0
+    lvl = "高" if std_mean >= 0.10 else ("中" if std_mean >= 0.05 else "低")
+
+    # --- argmax 一致度 ---
+    argmaxes = [max(range(3), key=lambda i: v[i]) for v in vs]
+    counts = _Counter(argmaxes)
+    n_mode = max(counts.values())
+    consensus = n_mode / float(len(vs))
+    if n_mode == len(vs): morph = "5/5"
+    elif n_mode == len(vs) - 1: morph = "4:1"
+    elif n_mode == 3 and len(counts) == 2: morph = "3:2"
+    elif n_mode == 2 and len(counts) == 3: morph = "2:2:1"
+    else: morph = "2:1:1:1"
+
+    # --- 共识分布熵（Aleatoric 代理） ---
+    mean_p = [sum(v[i] for v in vs) / len(vs) for i in range(3)]
+    mean_p = [p for p in mean_p if p > 0]
+    entropy = float(-sum(p * math.log(p) for p in mean_p))
+
+    # --- 离群模型（方法论多样性信号） ---
+    mean_v = [sum(v[i] for v in vs) / len(vs) for i in range(3)]
+    dists = [math.sqrt(sum((v[i] - mean_v[i])**2 for i in range(3))) for v in vs]
+    outlier_idx = int(max(range(len(vs)), key=lambda i: dists[i]))
+    outlier_name = list(avail.keys())[outlier_idx]
+
+    return {"lvl": lvl, "std_mean": std_mean, "n_avail": n,
+            "consensus": consensus, "morph": morph, "entropy": entropy,
+            "outlier_name": outlier_name}
 
 
 def _odds_delta_label(prev, cur):
@@ -3235,6 +3655,13 @@ def run(args):
                 print(f"  ❄️ FROZEN 已开球封版: 无既有赛前预测，整场跳过（不重预测）")
             continue
 
+        # C-206 硬条件②：降级模式下，无昨日特征的新场次跳过（不用默认/兜底特征硬算）
+        if args.degraded_stale_features:
+            _sf_row = load_sofascore_data(conn, m["match_date"], home_cn)
+            if _sf_row is None:
+                print(f"  ⏭️ DEGRADED 跳过：无昨日特征（sofascore_team_features 无行），不硬算: {home_cn} vs {away_cn}")
+                continue
+
         # 1. 定位竞彩时序 match_id（仅 WDL 表）
         sporttery_mid = find_sporttery_match_id(conn, home_cn, away_cn, m["match_date"])
         # 竞彩未开胜平负盘：WDL 无记录，但让球/大小球/比分有记录（深盘强队常见，非采集缺失）
@@ -3252,9 +3679,9 @@ def run(args):
         #    data500 并从中提取兜底赔率，确保竞彩 WDL 缺失时报告仍可生成。
         data500 = load_500_data(conn, m["fid"])
         ouzhi = (data500 or {}).get("ouzhi") or {}
-        fb_w = ouzhi.get("avg_live_win") or ouzhi.get("avg_init_win")
-        fb_d = ouzhi.get("avg_live_draw") or ouzhi.get("avg_init_draw")
-        fb_l = ouzhi.get("avg_live_lose") or ouzhi.get("avg_init_lose")
+        fb_w = ouzhi.get("avg_live_win") or ouzhi.get("avg_init_win") or m.get("win")
+        fb_d = ouzhi.get("avg_live_draw") or ouzhi.get("avg_init_draw") or m.get("draw")
+        fb_l = ouzhi.get("avg_live_lose") or ouzhi.get("avg_init_lose") or m.get("lost")
         odds_data = build_sporttery_odds(conn, sporttery_mid, fb_w, fb_d, fb_l, other_mid=any_mid)
         wdl_snapshots = len(odds_data["wdl_odds"]["records"])
         timing_complete = wdl_snapshots >= 2  # 时序漂移分析需开盘/即时两条快照
@@ -3318,12 +3745,15 @@ def run(args):
         # 残留英文/别名路径（如 matches 表 FBref 英文行进主源的情况）。
         fname = f"{m['league']}_{_rd}_{_normalize_team_name(home_cn)}_vs_{_normalize_team_name(away_cn)}.md".replace("/", "-")
         report_path = out_dir / fname
+        # C-20261025-210 方案 C：渲染前归档跨目录同名旧报告（归档旧+写新，非原地覆盖）
+        # 零预测影响——仅文件 move + summary 分组；match_date 落库口径不变
+        _archived = archive_stale_reports(m, _rd)
         # C-20260922-053: 必须在 render_report 覆盖文件前解析赛前时间锚点
         replay_anchor, anchor_ev = (None, None)
         if args.replay:
             replay_anchor, anchor_ev = resolve_replay_anchor(m["match_date"], report_path)
         completeness = render_report(m, odds_data, result, extra, report_path, conn,
-                                     is_replay=args.replay)
+                                     is_replay=args.replay, degraded=args.degraded_stale_features)
         print(f"  ✅ 报告: {report_path.name} (完整度 {completeness}%)")
         if args.replay:
             print(f"  ♻️ 回放落库锚点: {replay_anchor} (证据={anchor_ev})")
@@ -3484,6 +3914,17 @@ def run(args):
             "wdl_snapshots": wdl_snapshots,
             "wdl_open": odds_data["wdl_odds"].get("open"),
             "wdl_close": odds_data["wdl_odds"].get("close"),
+            # C-20261026-222: 监控元数据增强——纯搬运（零重算零重逻辑），
+            # result['lambda_trace'] 是 prediction_core.py 内存已算好的同一份字典；
+            # 语义从「输入快照」微移向「推理过程快照」（首次纳入中间计算产物），
+            # 此后 fallback_0.33 / stage_bisect_skipped / source 可事后直数，
+            # 无需再靠 λ 指纹反推（C-20261026-211 扫描痛点）。
+            "lambda_trace": result.get("lambda_trace"),
+            # C-20261216-002 (G19/B1): Elo 查表审计随行落库——纯搬运（零重算零重逻辑），
+            # result['elo_trace'] 是 prediction_core.py 内存已算好的同一份字典；
+            # 此后 elo 命中/未命中、实际评分、快照 cutoff 与键数可事后直数，
+            # 无需再由 p_home/p_away 反推（reports/elo_calibration_and_g19_20261216.md §2.3）。
+            "elo_trace": result.get("elo_trace"),
         }, ensure_ascii=False)
 
         rows.append({
@@ -3515,6 +3956,8 @@ def run(args):
             # C-20260922-053: 回放补算的赛前时间锚点（普通模式恒 False/None）
             "_is_replay": bool(args.replay),
             "_pred_timestamp": replay_anchor,
+            # C-206: 0a-3 超时降级标记（透传至 model_predictions.method；正常模式为 None）
+            "_method": "DEGRADED_STALE_FEATURES" if args.degraded_stale_features else None,
             "_file": fname,
             "_wdl_snapshots": wdl_snapshots,
             "_wdl_not_offered": wdl_not_offered,
@@ -3589,5 +4032,7 @@ if __name__ == "__main__":
     parser.add_argument("--with-epl", action="store_true", help="启用英超独立参考模型（极慢，默认关闭）")
     parser.add_argument("--replay", action="store_true", help="回放模式：枚举已赛(status 2/5)场次，用已入库赔率+特征补生成赛前报告")
     parser.add_argument("--force", action="store_true", help="强制重生成报告（绕过 replay 的「已有预测跳过」检查，配合 --no-write 可只刷新报告 md 不污染 model_predictions）")
+    parser.add_argument("--degraded-stale-features", action="store_true",
+                        help="C-206: 0a-3 超时降级模式——复用昨日特征；报告加水印、model_predictions.method=DEGRADED_STALE_FEATURES、无昨日特征场次跳过")
     args = parser.parse_args()
     run(args)

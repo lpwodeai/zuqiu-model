@@ -37,6 +37,7 @@ from tg_lambda_calibrator import (  # noqa: E402
 )
 from prediction_core import CalcEngine, USE_UNIFIED_ENGINE, get_unified_engine  # noqa: E402
 from generate_unified_report import find_sporttery_match_id  # noqa: E402
+from model_anchors import SEGMENTS, SEGMENT_LABELS, segment_of  # noqa: E402  # SSOT（C-235）
 
 DB_PATH = PROJECT_DIR / "data" / "odds.db"
 REPORT_DIR = PROJECT_DIR / "reports"
@@ -59,6 +60,7 @@ def load_replay_samples(conn: sqlite3.Connection, league: Optional[str] = None) 
     sql = f"""
         SELECT lh.match_id, pmr.match_date, pmr.league,
                pmr.home_team, pmr.away_team,
+               lh.timestamp AS gen_ts,
                CAST(lh.prediction AS REAL) AS lambda_home,
                CAST(la.prediction AS REAL) AS lambda_away,
                pmr.actual_tg,
@@ -174,6 +176,7 @@ def replay_one(sample: Dict, conn: sqlite3.Connection, cfg: Dict[str, Any]) -> D
             "match_id": sample["match_id"],
             "match_date": date,
             "league": league,
+            "gen_ts": sample.get("gen_ts"),
             "actual_tg": int(sample["actual_tg"]),
             "published_over25": sample["published_over25"],
             "lambda_home_raw": round(lh, 4),
@@ -379,6 +382,7 @@ def write_report(met_a: Dict, met_b: Dict, pairs: List[Dict],
         a, b = pr["A"], pr["B"]
         per_match.append({
             "match_id": a["match_id"], "match_date": a["match_date"], "league": a["league"],
+            "gen_ts": a.get("gen_ts"), "segment": segment_of(a.get("gen_ts")),
             "actual_tg": a["actual_tg"], "status": a["status"],
             "published_over25": a["published_over25"],
             "control_over25": a["over25_prob"], "treatment_over25": b["over25_prob"],
@@ -387,12 +391,29 @@ def write_report(met_a: Dict, met_b: Dict, pairs: List[Dict],
             "trace": b["trace"],
             "control_dist_8": a["dist_8"], "treatment_dist_8": b["dist_8"],
         })
+    # C-235 增量：代际分层（按预测生成时间戳 gen_ts；不参与门禁，旧聚合读数保持不动）
+    seg_metrics: Dict[str, Dict] = {}
+    for seg_id in SEGMENTS:
+        sub = [pr for pr in pairs
+               if pr["A"]["status"] == "ok" and segment_of(pr["A"].get("gen_ts")) == seg_id]
+        if not sub:
+            seg_metrics[seg_id] = {"n": 0}
+            continue
+        ma = aggregate([p["A"] for p in sub])
+        mb = aggregate([p["B"] for p in sub])
+        seg_metrics[seg_id] = {
+            "n": ma["n"],
+            "A": {k: v for k, v in ma.items() if not k.startswith("_")},
+            "B": {k: v for k, v in mb.items() if not k.startswith("_")},
+        }
+
     json_path.write_text(json.dumps({
         "timestamp": ts, "cfg": {k: v for k, v in cfg.items()},
         "use_unified_engine": USE_UNIFIED_ENGINE,
         "fidelity": fidelity,
         "control": {k: v for k, v in met_a.items() if not k.startswith("_")},
         "treatment": {k: v for k, v in met_b.items() if not k.startswith("_")},
+        "by_segment": seg_metrics,
         "per_match": per_match,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -506,6 +527,22 @@ def write_report(met_a: Dict, met_b: Dict, pairs: List[Dict],
         s += (f"| {rng} | {x.get('n','—')} | {x.get('avg_pred','—')} "
               f"| {x.get('actual_rate','—')} | {x.get('gap','—')} | {y.get('n','—')} "
               f"| {y.get('avg_pred','—')} | {y.get('actual_rate','—')} | {y.get('gap','—')} |\n")
+
+    # 5.4 代际分层（C-235 增量读数，按预测生成时间 gen_ts；不参与门禁）
+    s += "\n### 5.4 代际分层（C-235，按预测生成时间 gen_ts；锚点 SSOT=scripts/model_anchors.py）\n\n"
+    s += "| 代际段 | 臂 | n | RPS | Brier | ECE | 大小球准确率 |\n|---|---|---:|---:|---:|---:|---:|\n"
+    for seg_id in SEGMENTS:
+        sm = seg_metrics.get(seg_id, {"n": 0})
+        label = f"{seg_id} {SEGMENT_LABELS[seg_id]}"
+        if not sm.get("n"):
+            s += f"| {label} | — | 0 | — | — | — | — |\n"
+            continue
+        ma, mb = sm["A"], sm["B"]
+        s += (f"| {label} | A | {ma['n']} | {ma['rps_mean']} | {ma['brier_mean']} "
+              f"| {ma['ece']} | {ma['over25_acc']} |\n")
+        s += (f"| {label} | B | {mb['n']} | {mb['rps_mean']} | {mb['brier_mean']} "
+              f"| {mb['ece']} | {mb['over25_acc']} |\n")
+    s += "\n"
 
     # 6 门禁
     s += "\n## 6. 上线门禁判定（计划 §6）\n\n"

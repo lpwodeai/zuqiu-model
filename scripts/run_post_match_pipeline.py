@@ -37,7 +37,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sqlite3
+import subprocess
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -46,6 +48,27 @@ from typing import Any, Dict, List, Optional
 # 项目根目录（scripts 的上一级）
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 ODDS_DB = PROJECT_DIR / "data" / "odds.db"
+
+# 非阻塞子进程：WDL bias monitor（C-013 触发检测器官，2026-11-04 挂入）
+# 设计：PostMatch 管线每天自动跑 → bias monitor 自动刷新 → watchdog 监测日志写入年龄
+#       失败不传染管线（Popen 不 wait）；monitor 只读零写库
+_BIAS_MONITOR = PROJECT_DIR / "scripts" / "wdl_bias_monitor.py"
+
+
+def _spawn_bias_monitor() -> None:
+    """非阻塞启动 wdl_bias_monitor。失败静默（非阻塞设计），watchdog 负责告警。"""
+    if not _BIAS_MONITOR.exists():
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, str(_BIAS_MONITOR)],
+            cwd=str(PROJECT_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 # 采集器路径（collection/）
 sys.path.insert(0, str(PROJECT_DIR / "collection"))
@@ -65,7 +88,6 @@ from post_match_schema import (  # noqa: E402
 from post_match_cache import save_post_data  # noqa: E402  C-20261002-001 赛后明细落库
 from attribution_engine import AttributionEngine, get_event_id, resolve_matches_row  # noqa: E402
 sys.path.insert(0, str(PROJECT_DIR / "features"))
-from sofascore_pre_match_features import SOFA_TEAM_CN_MAP  # noqa: E402
 from confidence_review import baseline_level  # noqa: E402
 from generate_post_match_report import (  # noqa: E402
     _fill_review_fields,
@@ -78,7 +100,8 @@ from generate_post_match_report import (  # noqa: E402
 )
 # C-20260919-021: 让球盘口线解析（中文串→数值，与赛前报告同口径）
 from generate_unified_report import parse_hcp_line  # noqa: E402
-from feature_utils import normalize_team_name  # noqa: E402
+# C-20261213-008（C-190 批1 / C-225）：键/日期 SSOT
+from match_identity import canonical_date, find_review, pair_of  # noqa: E402
 
 DEFAULT_LOGGER_NAME = "post_match_pipeline"
 DEFAULT_CATCHUP_DAYS = 7
@@ -93,6 +116,7 @@ def _get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(str(ODDS_DB))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -269,7 +293,8 @@ def collect_target_matches(
             "league": league,
             "handicap": row["handicap"],
         })
-    return targets
+    # C-225：--date 批量模式同样按物理身份去重；--match-id 为显式单场通道，保持原样
+    return targets if match_id_filter else _drop_duplicate_identities(conn, targets)
 
 
 def collect_catchup_targets(
@@ -288,7 +313,8 @@ def collect_catchup_targets(
         LEFT JOIN matches m ON mp.match_id = m.match_id
         LEFT JOIN post_match_review pmr ON mp.match_id = pmr.match_id
         WHERE pmr.match_id IS NULL
-          AND substr(mp.match_id, 1, 10) BETWEEN ? AND ?
+          AND m.match_id IS NOT NULL
+          AND COALESCE(NULLIF(m.match_date, ''), substr(mp.match_id, 1, 10)) BETWEEN ? AND ?
         ORDER BY mp.match_id DESC
         LIMIT ?
         """,
@@ -314,7 +340,37 @@ def collect_catchup_targets(
             "league": league,
             "handicap": row["handicap"],
         })
-    return targets
+    return _drop_duplicate_identities(conn, targets)
+
+
+def _drop_duplicate_identities(
+    conn: sqlite3.Connection, targets: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """C-225：同物理场次只留一条。
+
+    SQL 的 `pmr.match_id IS NULL` 只按键判重，中英双名 / 跨零点日期会各自出队；
+    此处按 canonical 主客同序 + 日期 ±1 天 + fid/事件再判一次，已复盘或本批内
+    已排队的同身份目标一律剔除（保持 targets 原有顺序）。
+    """
+    kept: List[Dict[str, Any]] = []
+    groups: List[tuple] = []
+    for t in targets:
+        alias = find_review(conn, t["match_id"], event_id=t.get("event_id"))
+        if alias:
+            continue
+        _, h, a = pair_of(t["match_id"], conn=conn)
+        try:
+            d = date.fromisoformat(canonical_date(conn, t["match_id"]))
+        except ValueError:
+            d = None
+        if d is not None and any(
+            hh == h and aa == a and abs((d - dd).days) <= 1 for hh, aa, dd in groups
+        ):
+            continue
+        if d is not None:
+            groups.append((h, a, d))
+        kept.append(t)
+    return kept
 
 
 def get_model_name(conn: sqlite3.Connection, match_id: str) -> str:
@@ -443,25 +499,13 @@ def _write_quality_level(conn: sqlite3.Connection, match_id: str,
 def _find_reviewed_alias(
     conn: sqlite3.Connection, event_id: str, current_mid: str
 ) -> Optional[str]:
-    """该 SofaScore event 是否已有其他 match_id 口径的复盘行。
+    """该物理场次是否已有其他 match_id 口径的复盘行（C-225）。
 
-    mapping 的 home/away_team_cn 存英文，经 SOFA_TEAM_CN_MAP 转中文后，
-    按 match_date + 中文双队名在 post_match_review 查重。
+    旧实现只按「mapping 日期 + Sofa 中文名」精确匹配，日期漂移/中英双名/无 event
+    三类漏配正是双复盘来源；现统一走 match_identity.find_review
+    （fid 精确 → SofaScore/fbref 事件 → canonical 主客同序 + 日期 ±1 天）。
     """
-    row = conn.execute(
-        "SELECT match_date, home_team_cn, away_team_cn FROM fbref_match_mapping "
-        "WHERE fbref_match_id=? LIMIT 1", (event_id,)).fetchone()
-    if not row:
-        return None
-    home_cn = SOFA_TEAM_CN_MAP.get(row["home_team_cn"])
-    away_cn = SOFA_TEAM_CN_MAP.get(row["away_team_cn"])
-    if not home_cn or not away_cn:
-        return None
-    r = conn.execute(
-        "SELECT match_id FROM post_match_review "
-        "WHERE match_date=? AND home_team=? AND away_team=? AND match_id<>? LIMIT 1",
-        (row["match_date"], home_cn, away_cn, current_mid)).fetchone()
-    return r["match_id"] if r else None
+    return find_review(conn, current_mid, event_id=event_id)
 
 
 def process_one(
@@ -585,7 +629,7 @@ def process_one(
     # ---- A4 生成 8 章节复盘报告 ----
     row = _load_review_row(conn, mid)
     report = build_report(row, pred, fields, attr, dq, post_data=post_data)
-    mdate = str(row["match_date"] or mid[:10]).replace("-", "")
+    mdate = canonical_date(conn, mid).replace("-", "")
     out_dir = PROJECT_DIR / "docs" / "post_match" / mdate
     out_dir.mkdir(parents=True, exist_ok=True)
     fname = f"{row['league'] or '未知'}_{_safe_name(row['home_team'])}_vs_{_safe_name(row['away_team'])}_复盘.md"
@@ -729,6 +773,32 @@ def run_pipeline(
         except Exception as _e:
             logger.warning(f"[B3-AUTO-SCAN] 触发失败（不影响复盘主流程）: {_e}")
 
+    # C-20261020-161：λ 分桶可靠性曲线随赛果回填滚动刷新（A1 写库后同节奏，钉死挂钩点，非"有空才跑"）。
+    # 非阻塞 subprocess 触发，监控脚本本身只读（mode=ro），任何异常全隔离不影响复盘主流程。
+    if not dry_run:
+        try:
+            subprocess.Popen(
+                [sys.executable, str(PROJECT_DIR / "scripts" / "lambda_reliability_monitor.py")],
+                cwd=str(PROJECT_DIR),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            logger.info("[LAMBDA-RELIABILITY] 已非阻塞触发 lambda_reliability_monitor.py")
+        except Exception as _e:
+            logger.warning(f"[LAMBDA-RELIABILITY] 触发失败（不影响复盘主流程）: {_e}")
+
+    # C-20261202-002：首发预测准确率复盘（推算 XI / SofaScore 预测 XI vs 实际 XI）。
+    # 每日最多一次（脚本内 state 去重），只新增独立表与月报，不触碰预测/特征/归因/λ。
+    if not dry_run:
+        try:
+            subprocess.Popen(
+                [sys.executable, str(PROJECT_DIR / "scripts" / "xi_pred_vs_actual_audit.py"), "--auto"],
+                cwd=str(PROJECT_DIR),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            logger.info("[XI-ACCURACY] 已非阻塞触发 xi_pred_vs_actual_audit.py --auto")
+        except Exception as _e:
+            logger.warning(f"[XI-ACCURACY] 触发失败（不影响复盘主流程）: {_e}")
+
     print("=" * 70)
     print(f"复盘闭环汇总（{'dry-run 不写库' if dry_run else '已写库'}）")
     print(f"  目标场次      : {stats['total']}")
@@ -850,7 +920,7 @@ def run_reattribute(
                 dq["score"] = float(frozen)
                 dq["alert"] = float(frozen) < 0.7
                 report = build_report(row2, pred, fields, attr, dq, post_data=post_data)
-                mdate = str(row2["match_date"] or mid[:10]).replace("-", "")
+                mdate = canonical_date(conn, mid).replace("-", "")
                 out_dir = PROJECT_DIR / "docs" / "post_match" / mdate
                 out_dir.mkdir(parents=True, exist_ok=True)
                 fname = (f"{row2['league'] or '未知'}_{_safe_name(row2['home_team'])}_vs_"
@@ -926,6 +996,8 @@ def main() -> None:
             run_reattribute(conn, args.days, args.limit, args.match_id, args.dry_run, logger)
         finally:
             conn.close()
+        if not args.dry_run:
+            _spawn_bias_monitor()  # 非阻塞，失败静默
         return
 
     if args.match_id:
@@ -944,6 +1016,8 @@ def main() -> None:
     logger = setup_logging("post-match-pipeline")
     run_pipeline(mode, match_date, match_id_filter, args.dry_run,
                  args.limit, args.catchup_days, logger)
+    if not args.dry_run:
+        _spawn_bias_monitor()  # 非阻塞，失败静默
 
 
 if __name__ == "__main__":

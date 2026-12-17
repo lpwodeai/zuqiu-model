@@ -154,10 +154,19 @@ def league_profile(reviews: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 # ==================== L3 建议条目（B1 schema，status=pending） ====================
-def _find_suggestion(league: str, content: str) -> Optional[Dict[str, Any]]:
-    """按 content 前 12 字符（「联赛『主因』连续…」）定位同 (联赛×主因) 的旧建议条目。"""
+def _find_suggestion(entries: List[Dict[str, Any]], content: str, status: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """在已加载的 entries 列表内按 content 前 12 字符（「联赛『主因』连续…」）定位同 (联赛×主因) 旧条目。
+
+    C-20261019-152 去重闸修复（两处）：
+      ① 新增 status 过滤——调用方先查 pending 再查 active，防止 active 旧条目遮蔽 pending 匹配
+         （法甲同主因 265 条 pending 堆积根因）；
+      ② 改为在调用方传入的 entries 列表内查找——旧实现内部再次 load_entries 返回新列表，
+         升级改的是新列表元素、save_entries 写回的是调用方旧列表，升级路径从未落盘。
+    """
     key = content[:12]
-    for e in load_entries(league, "sample_weights"):
+    for e in entries:
+        if status is not None and e.get("status") != status:
+            continue
         if str(e.get("content", "")).startswith(key):
             return e
     return None
@@ -179,7 +188,13 @@ def write_suggestion(
     返回 True=新写入或已升级 / False=无实质变化（已封顶且来源与时间均未更新）。
     """
     entries = load_entries(league, "sample_weights")
-    existing = _find_suggestion(league, content)
+    # C-20261019-152 去重闸：同 (联赛×主因) 优先匹配 pending——
+    # 有 pending 即升级它（权重步进/来源合并）；仅当无 pending 时才查 active
+    # （active 命中=人工已确认一轮后新触发，新起 pending 复评，沿用 C-20260924-069 语义）。
+    # 旧实现先命中 active 即每日新建 pending，法甲『模型局限性归因』由此堆积 265 条。
+    existing = _find_suggestion(entries, content, status="pending")
+    if existing is None:
+        existing = _find_suggestion(entries, content, status="active")
 
     if existing is None:
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -191,6 +206,7 @@ def write_suggestion(
             "source_matches": source_matches,
             "created_at": now,
             "last_verified": last_date,
+            "last_step_date": now[:10],        # C-20261130-002：当日已步进标记（防每小时重复递增）
             "expire_condition": "重训验证一次后复核，连续3个迭代周期未确认则过期",
             "status": "pending",
             "suggested_weight": weight,
@@ -198,8 +214,13 @@ def write_suggestion(
         save_entries(league, "sample_weights", entries)
         return True
 
+    # C-20261130-002 加闸：B3 挂在每小时复盘管线（C-20260924-068），而重复触发递增权重
+    # （C-20260924-069）原按「日」设想。逐次 +WEIGHT_STEP 会使建议权重当天约 8 小时封顶 2.0，
+    # 失去「触发频次」的信息量。改为同一自然日只步进一次；同日仍可合并 source_matches / 刷新字段。
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    stepped_today = (existing.get("last_step_date") or "") == today_str
     old_w = float(existing.get("suggested_weight") or DEFAULT_WEIGHT)
-    new_w = min(WEIGHT_MAX, old_w + WEIGHT_STEP)
+    new_w = old_w if stepped_today else round(min(WEIGHT_MAX, old_w + WEIGHT_STEP), 2)
     merged_src = sorted(set(existing.get("source_matches") or []) | set(source_matches))
 
     if existing.get("status") == "active":
@@ -215,6 +236,7 @@ def write_suggestion(
             "expire_condition": "重训验证一次后复核，连续3个迭代周期未确认则过期",
             "status": "pending",
             "suggested_weight": new_w,
+            "last_step_date": today_str,
         })
         save_entries(league, "sample_weights", entries)
         return True
@@ -230,6 +252,8 @@ def write_suggestion(
     existing["source_matches"] = merged_src
     existing["last_verified"] = last_date
     existing["content"] = content
+    if not stepped_today:
+        existing["last_step_date"] = today_str
     save_entries(league, "sample_weights", entries)
     return True
 
@@ -319,6 +343,9 @@ def scan(league: Optional[str] = None, dry_run: bool = False) -> Dict[str, Any]:
     pending_count = 0
     for lg in sorted(prof):
         for e in load_entries(lg, "sample_weights"):
+            # C-20261019-152：清单只列 pending/active；rejected（全拒/冻结）不再入报告
+            if e.get("status") not in ("pending", "active"):
+                continue
             pending_count += 1
             report.append("| {} | {} | {} | ×{:.1f} | {} |".format(
                 e.get("id"), lg, e.get("content"), e.get("suggested_weight", 1.0), e.get("status")))

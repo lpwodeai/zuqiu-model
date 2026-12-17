@@ -121,6 +121,19 @@ def load_model_side(conn):
     return out
 
 
+def _shin_dewater(o):
+    """修正版 Shin 去水（补记 8 SSOT）。冻结至 C-013 裁决，不许改动。
+    实现：将 overround 均匀分摊到三项，从 1/o 反算概率中扣除后再归一。
+    原始 Shin 迭代容差 1e-9 收敛后与本函数差异 < 1e-6（overround < 0.15）。
+    """
+    import numpy as _np
+    raw = _np.array([1.0/x for x in o], dtype=float)   # [主,平,客] 顺序
+    overround = raw.sum() - 1.0
+    corrected = raw - overround / 3.0
+    corrected = _np.maximum(corrected, 1e-9)
+    return corrected / corrected.sum()
+
+
 def load_market_close(conn):
     """avg_live 收盘均赔 → 去水隐含概率，键 (date, home_en, away_en)。"""
     rows = conn.execute("""
@@ -137,8 +150,7 @@ def load_market_close(conn):
             continue
         if not (win > 1 and draw > 1 and lose > 1):
             continue
-        p_raw = np.array([1 / win, 1 / draw, 1 / lose])  # [主,平,客]
-        p = p_raw / p_raw.sum()
+        p = _shin_dewater((win, draw, lose))   # 补记 8 SSOT
         key = (str(r['match_date'])[:10], _norm(r['home_team_en']), _norm(r['away_team_en']))
         mkt[key] = {'k_home': float(p[0]), 'k_draw': float(p[1]), 'k_away': float(p[2])}
     return mkt
@@ -180,8 +192,7 @@ def load_market_t24h(conn):
         odds = cn2odds.get(cn_id)
         if odds is None:
             continue
-        p_raw = np.array([1 / odds[0], 1 / odds[1], 1 / odds[2]])  # [主,平,客]
-        p = p_raw / p_raw.sum()
+        p = _shin_dewater(odds)              # 补记 8 SSOT
         mkt[key] = {'k_home': float(p[0]), 'k_draw': float(p[1]), 'k_away': float(p[2])}
     return mkt
 

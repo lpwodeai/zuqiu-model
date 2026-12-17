@@ -41,7 +41,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "odds.db"
 REPORT_DIR = BASE_DIR / "reports"
 
-MAX_GOALS = 5                 # 与入库 Score_grid_* 网格一致（0..5）
+MAX_GOALS = 5                 # 本脚本 ZIP 模型**自身**的网格（0..5）；≠ 入库口径：
+                              # 入库 Score_grid_* 在 2026-10-06 前为 0..5（36 格）、之后为 0..7（64 格），
+                              # 回测侧为 0..8。详见 C-20261217-006
 LOW_SCORE_CELLS = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (0, 2)]
 EPS = 1e-10                   # LogLoss 平滑，避免 log(0)
 

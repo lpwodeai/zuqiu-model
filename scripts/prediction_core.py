@@ -65,6 +65,134 @@ def log_model(name, stage, msg, level='info'):
 
 
 # ============================================================
+# C-20261216-002 (G19/B1): Elo 查表可观测性 —— 零数值影响
+# ============================================================
+# G19 根因之一：elo_ratings.get(team, 1500) 未命中时静默回落默认值，
+# 既无日志也无计数，导致身份查表缺陷无法直接统计，只能事后由
+# p_home/p_away 反推（见 reports/elo_calibration_and_g19_20261216.md §2.3）。
+# 本设施只新增审计与告警：查表键、默认值、概率计算路径一律不变
+# （CN↔EN 映射兜底属 B2、快照版本钉住属 B3，均不在本次范围）。
+ELO_LOOKUP_AUDIT = os.environ.get('TRAE_ELO_AUDIT', '1') != '0'
+ELO_LOOKUP_LOG_LIMIT = 20          # 每进程未命中告警条数上限，防刷屏
+ELO_LOOKUP_STATS = {
+    'calls': 0, 'both_hit': 0, 'both_miss': 0, 'one_sided': 0,
+    'miss_teams': {},              # team -> 未命中次数
+}
+_LAST_ELO_TRACE = {}               # caller -> 最近一次查表 trace（单线程顺序写入）
+_elo_lookup_warned = [0]
+
+
+def _elo_canon_key(name):
+    """C-20261216-005 (B2a): Elo 队名 canonical 形式（去常见后缀/标点、统一大小写空白）。
+
+    仅用于**同一身份的不同拼写**归并，不做跨语言映射（CN->EN 属 B2b，会新增覆盖）。
+    """
+    import re as _re
+    s = str(name).strip()
+    s = _re.sub(r"\s+(FC|AFC|CF|SC|AC|SAD|CD|UD|SV|BK)$", "", s, flags=_re.I)
+    s = _re.sub(r"[.\-']", "", s)
+    return _re.sub(r"\s+", " ", s).strip().casefold()
+
+
+_ELO_CANON_CACHE = {'sig': None, 'canon': None}
+
+
+def _elo_canon_index(elo_ratings):
+    """C-20261216-005 (B2a): canonical -> 代表键索引。
+
+    **只收录「同值组」**：组内 elo 取值不一致的一律不合并，从而保证
+    「合并/归一」不会改变任何一次查表的数值（等价重构，非覆盖补齐）。
+    """
+    sig = (id(elo_ratings), len(elo_ratings))
+    if _ELO_CANON_CACHE['sig'] == sig:
+        return _ELO_CANON_CACHE['canon']
+    groups = {}
+    for k in elo_ratings:
+        groups.setdefault(_elo_canon_key(k), []).append(k)
+    canon = {}
+    for c, ks in groups.items():
+        if len(ks) == 1:
+            canon[c] = ks[0]
+            continue
+        if len({round(float(elo_ratings[k]), 10) for k in ks}) == 1:
+            canon[c] = sorted(ks)[0]
+    _ELO_CANON_CACHE['sig'] = sig
+    _ELO_CANON_CACHE['canon'] = canon
+    return canon
+
+
+def _elo_resolve(name, elo_ratings):
+    """C-20261216-005 (B2a): 返回 (键, 解析方式)。exact 优先，其次同值别名，否则 None。
+
+    实测（`%TEMP%\b2a_prereq.py`）：DB 身份空间 345 个队名中 alias 触发 **0 次**，
+    故本层在当前数据上严格零数值影响，仅作快照拼写漂移的防御。
+    """
+    if name in elo_ratings:
+        return name, 'exact'
+    key = _elo_canon_index(elo_ratings).get(_elo_canon_key(name))
+    return (key, 'alias') if key else (None, 'none')
+
+
+def _elo_lookup_with_audit(home_team, away_team, elo_ratings, elo_momentum,
+                           caller='WDL'):
+    """Elo 查表 + G19 审计 + B2a 身份归一。
+
+    返回 (home_elo, away_elo, home_mom, away_mom, trace)。
+    前四项与原四处 dict.get(...) 取值**完全一致**；trace 仅作审计随行输出。
+    """
+    h_key, h_mode = _elo_resolve(home_team, elo_ratings)
+    a_key, a_mode = _elo_resolve(away_team, elo_ratings)
+    home_elo = elo_ratings.get(h_key, 1500) if h_key is not None else 1500
+    away_elo = elo_ratings.get(a_key, 1500) if a_key is not None else 1500
+    home_mom = elo_momentum.get(h_key, 0) if h_key is not None else 0
+    away_mom = elo_momentum.get(a_key, 0) if a_key is not None else 0
+    h_hit = h_key is not None
+    a_hit = a_key is not None
+    trace = {
+        'caller': caller,
+        'home_team_key': home_team, 'away_team_key': away_team,
+        'home_hit': h_hit, 'away_hit': a_hit,
+        'home_resolution': h_mode, 'away_resolution': a_mode,
+        'home_resolved_key': h_key, 'away_resolved_key': a_key,
+        'lookup': ('both_hit' if h_hit and a_hit
+                   else 'both_miss' if not h_hit and not a_hit else 'one_sided'),
+        'home_elo': home_elo, 'away_elo': away_elo,
+        'home_momentum': home_mom, 'away_momentum': away_mom,
+        'elo_diff_served': home_elo - away_elo + home_mom - away_mom,
+        'snapshot_teams': len(elo_ratings),
+        'default_elo_fallback': 1500,
+    }
+    _LAST_ELO_TRACE[caller] = trace
+    if ELO_LOOKUP_AUDIT:
+        st = ELO_LOOKUP_STATS
+        st['calls'] += 1
+        st[trace['lookup']] += 1
+        for team, hit in ((home_team, h_hit), (away_team, a_hit)):
+            if not hit:
+                st['miss_teams'][team] = st['miss_teams'].get(team, 0) + 1
+        if trace['lookup'] != 'both_hit' and _elo_lookup_warned[0] < ELO_LOOKUP_LOG_LIMIT:
+            _elo_lookup_warned[0] += 1
+            log_model('WDL模型', 'Elo查表',
+                      'G19审计[%s]: %s home="%s"(hit=%s) away="%s"(hit=%s) '
+                      '快照%d键；未命中方静默回落默认 Elo=1500/momentum=0'
+                      % (caller, trace['lookup'], home_team, h_hit,
+                         away_team, a_hit, len(elo_ratings)), 'warning')
+    return home_elo, away_elo, home_mom, away_mom, trace
+
+
+def get_elo_lookup_stats(reset=False):
+    """进程级 Elo 查表审计快照（复盘/监控直读，不再需由概率反推）。"""
+    st = ELO_LOOKUP_STATS
+    out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in st.items()}
+    out['log_limit'] = ELO_LOOKUP_LOG_LIMIT
+    if reset:
+        st['calls'] = st['both_hit'] = st['both_miss'] = st['one_sided'] = 0
+        st['miss_teams'].clear()
+        _elo_lookup_warned[0] = 0
+    return out
+
+
+# ============================================================
 # 配置常量
 # ============================================================
 # WDL 模型参数
@@ -126,6 +254,7 @@ T006_RHO = -0.30
 T006_RHO_HIGH = -0.10
 # C-20260920-030: DC 联赛ρ查表（与 train_stacking_meta.py 同源，train/serve 一致）
 LEAGUE_RHO = {"英超": -0.08, "西甲": -0.12, "意甲": -0.15, "德甲": -0.05, "法甲": -0.10}
+
 T006_POISSON_WEIGHT = 0.85
 T006_MC_WEIGHT = 0.15
 T006_SCORE_ODDS_ALPHA = 0.30
@@ -548,6 +677,38 @@ class CalcEngine:
         elif LAMBDA_SPLIT_MODE == "bisect":
             trace["stage_bisect_skipped"] = "no_market_wdl_keep_symmetric"
 
+        # C-20261101-002: legacy 拆分失衡兜底（bisect_guard）
+        # legacy stage1 独立乘数 (0.5+1.5p) 会把市场强度差二次放大：实测
+        # 拜仁 vs 多特 市场 75%/11% 时 legacy 得 5.65/0.36（diff 5.29，
+        # 最可能比分 5:0、7+ 球概率异常）。当 legacy 结果超告警阈值且市场
+        # WDL 可用时，锁死 legacy 总量、用修正后的独立泊松二分反演重拆分
+        # （不改 config 的全局 bisect 门禁，只对本场失衡兜底）。
+        if (split_mode == "legacy" and wdl_source == "odds_implied"
+                and abs(lambda_home_adj - lambda_away_adj) > LAMBDA_DIFF_ALERT_THRESHOLD):
+            try:
+                _guard_total = lambda_home_adj + lambda_away_adj
+                _gh, _ga = CalcEngine.solve_lambda_split_bisection(
+                    win_home, win_away, _guard_total)
+                trace["stage_bisect_guard"] = {
+                    "source": wdl_source,
+                    "win_home": round(win_home, 4),
+                    "win_away": round(win_away, 4),
+                    "total_locked": round(_guard_total, 4),
+                    "legacy_home": round(lambda_home_adj, 4),
+                    "legacy_away": round(lambda_away_adj, 4),
+                    "lambda_home": round(_gh, 4),
+                    "lambda_away": round(_ga, 4),
+                }
+                log_model('A-002', 'λ拆分兜底',
+                          f'legacy 失衡 {lambda_home_adj:.3f}/{lambda_away_adj:.3f} '
+                          f'(diff={abs(lambda_home_adj - lambda_away_adj):.3f}) '
+                          f'→ 锁总量 {_guard_total:.3f} 二分重拆分为 {_gh:.3f}/{_ga:.3f}')
+                lambda_home_adj, lambda_away_adj = _gh, _ga
+                split_mode = "bisect_guard"
+            except Exception as e:
+                log_model('A-002', 'λ拆分兜底',
+                          f'兜底重拆分失败保留 legacy: {type(e).__name__}: {e}', 'warning')
+
         log_model('A-002', 'λ调整',
                   f'λ_home: {lambda_home:.3f}→{lambda_home_adj:.3f} '
                   f'(wdl={wdl_scale_home:.2f}, tg={tg_scale:.2f}), '
@@ -643,10 +804,9 @@ class CalcEngine:
     @staticmethod
     def calc_win_draw_lose_elo(home_team, away_team, elo_ratings, elo_momentum):
         """Elo WDL: 基于 Elo 评分计算胜平负概率"""
-        home_elo = elo_ratings.get(home_team, 1500)
-        away_elo = elo_ratings.get(away_team, 1500)
-        home_mom = elo_momentum.get(home_team, 0)
-        away_mom = elo_momentum.get(away_team, 0)
+        # C-20261216-002 (B1): 查表审计，取值与原四处 dict.get 完全一致
+        home_elo, away_elo, home_mom, away_mom, _ = _elo_lookup_with_audit(
+            home_team, away_team, elo_ratings, elo_momentum, caller='WDL')
         elo_diff = home_elo - away_elo + home_mom - away_mom
         p_home = 1.0 / (1.0 + 10 ** (-elo_diff / 400.0))
         p_away = 1.0 / (1.0 + 10 ** (elo_diff / 400.0))
@@ -892,6 +1052,77 @@ def load_wdl_model():
         }
 
 
+def _build_elo_snapshot_meta(path, snapshot):
+    """C-20261216-004 (B3): Elo 快照版本钉住 —— 元数据全部由文件本身推导，**不改写资产**。
+
+    为什么不在 JSON 里写字段：快照每日 20:48 左右被自动重建（实证据
+    reports/g19_b1_observability_20261216.md §3.5），写入的字段次日即被冲掉。
+    改为加载时按文件内容取指纹，则每次预测都能留下当时的版本，且零资产改动。
+    """
+    er = (snapshot or {}).get('elo_ratings') or {}
+    em = (snapshot or {}).get('elo_momentum') or {}
+    cutoff = (snapshot or {}).get('cutoff_date')
+    meta = {
+        'cutoff_date': cutoff,
+        'k_factor': (snapshot or {}).get('k_factor'),
+        'home_advantage': (snapshot or {}).get('home_advantage'),
+        'default_elo': (snapshot or {}).get('default_elo'),
+        'teams': len(er),
+        'key_count': len(er),
+        'snapshot_version': None,
+        'content_sha256': None,
+        'built_at': None,
+        'size_bytes': None,
+        'key_lang_cn': 0,
+        'key_lang_en': 0,
+        'keys_consistent': None,
+        'identity_contract': 'undetermined',
+        'expected_sha256_match': None,
+    }
+    try:
+        import hashlib
+        with open(path, 'rb') as f:
+            raw = f.read()
+        meta['content_sha256'] = hashlib.sha256(raw).hexdigest()
+        meta['size_bytes'] = len(raw)
+        meta['built_at'] = datetime.fromtimestamp(os.path.getmtime(path)).isoformat(timespec='seconds')
+    except Exception as e:
+        log_model('T-005 v3', 'Elo快照', 'B3 取指纹失败: %s' % e, 'warning')
+
+    cn = sum(1 for k in er if any('\u4e00' <= c <= '\u9fff' for c in str(k)))
+    meta['key_lang_cn'] = cn
+    meta['key_lang_en'] = len(er) - cn
+    # 身份口径由实际键语言构成声明，不做假设
+    meta['identity_contract'] = ('en_only' if cn == 0
+                                 else 'cn_only' if cn == len(er) else 'mixed')
+    meta['keys_consistent'] = (set(er) == set(em))
+
+    if meta['content_sha256']:
+        meta['snapshot_version'] = '%s-%s' % (cutoff or 'nocutoff',
+                                              meta['content_sha256'][:12])
+    # 复盘/影子期版本钉住：设 TRAE_ELO_EXPECT_SHA256 后，指纹不符仅告警不降级
+    expect = os.environ.get('TRAE_ELO_EXPECT_SHA256')
+    if expect:
+        actual = meta['content_sha256'] or ''
+        meta['expected_sha256_match'] = actual.startswith(expect.lower())
+        if not meta['expected_sha256_match']:
+            log_model('T-005 v3', 'Elo快照',
+                      'B3 版本钉住失败: 期望 sha256=%s 实际=%s（复盘须固定快照版本）'
+                      % (expect, actual), 'warning')
+    if not meta['keys_consistent']:
+        log_model('T-005 v3', 'Elo快照',
+                  'B3 完整性告警: elo_ratings 与 elo_momentum 键集不一致 (ratings=%d momentum=%d)'
+                  % (len(er), len(em)), 'warning')
+    if not cutoff:
+        log_model('T-005 v3', 'Elo快照',
+                  'B3 告警: 快照缺 cutoff_date，版本指纹退化为 nocutoff-<sha>', 'warning')
+    log_model('T-005 v3', 'Elo快照',
+              'B3 版本 %s | keys=%d (cn=%d/en=%d) | %s | built_at=%s'
+              % (meta['snapshot_version'], meta['key_count'], meta['key_lang_cn'],
+                 meta['key_lang_en'], meta['identity_contract'], meta['built_at']))
+    return meta
+
+
 def load_t005v3_model():
     """加载 T-005 v3 让球模型 (71维, 两阶段)"""
     log_model('T-005 v3', '加载', '开始加载T-005 v3模型...')
@@ -929,6 +1160,8 @@ def load_t005v3_model():
             'dir_model': dir_model,
             'elo_ratings': elo_snapshot.get('elo_ratings', {}),
             'elo_momentum': elo_snapshot.get('elo_momentum', {}),
+            # C-20261216-002 (B1) + C-20261216-004 (B3): 快照元数据随行，版本指纹由加载时推导
+            'elo_snapshot_meta': _build_elo_snapshot_meta(T005V3_ELO_PATH, elo_snapshot),
             'status': 'loaded',
         }
     except Exception as e:
@@ -937,6 +1170,7 @@ def load_t005v3_model():
         return {
             'draw_model': None, 'dir_model': None,
             'elo_ratings': {}, 'elo_momentum': {},
+            'elo_snapshot_meta': None,   # C-20261216-004 (B3): 降级路径显式 None
             'status': 'degraded',
         }
 
@@ -1207,6 +1441,7 @@ class WDLPredictor:
         league = match.get('league', match.get('league_cn', ''))
         platt_applied = 0  # C-20261004-004: 本场 XGB/LGB 子模型应用分联赛 Platt 的数量
         platt_shadow = {}  # C-20261004-004: shadow 对照（未校准原始概率）
+        elo_trace = None   # C-20261216-002 (B1): 本场 Elo 查表审计（随行落库）
 
         log_model('WDL模型', '预测', f'开始预测: {home_cn} vs {away_cn}')
 
@@ -1262,6 +1497,8 @@ class WDLPredictor:
                 if t005_models and t005_models.get('elo_ratings'):
                     elo_ratings = t005_models['elo_ratings']
                     elo_momentum = t005_models.get('elo_momentum', {})
+                # C-20261216-002 (B1): 快照元数据（缺失时为 None，不影响任何计算）
+                elo_snapshot_meta = (t005_models or {}).get('elo_snapshot_meta')
 
                 # 子模型预测
                 sub_probs = {}
@@ -1288,6 +1525,12 @@ class WDLPredictor:
                 # 4. Elo WDL
                 elo_probs = CalcEngine.calc_win_draw_lose_elo(home_team, away_team, elo_ratings, elo_momentum)
                 sub_probs['elo'] = elo_probs
+                # C-20261216-002 (B1): 取回本场 Elo 查表审计（calc 内部以 caller='WDL' 记录）
+                elo_trace = dict(_LAST_ELO_TRACE.get('WDL') or {})
+                if elo_snapshot_meta:
+                    elo_trace['snapshot_meta'] = elo_snapshot_meta
+                # C-20261216-002 (B1): 跨函数传递（predict_unified 非本函数作用域）
+                _LAST_ELO_TRACE['WDL_final'] = elo_trace
                 log_model('WDL模型', 'Elo', f'主胜={elo_probs["win"]*100:.1f}% 平局={elo_probs["draw"]*100:.1f}% 客胜={elo_probs["lose"]*100:.1f}%')
 
                 # 4b. 贝叶斯层级模型 (P1-7) — 分联赛纯赛果统计模型
@@ -1514,7 +1757,9 @@ class WDLPredictor:
 
         # C-20260919-022: XGB 缺失哨兵——防止"—"再次悄无声息（历史教训 C-020 float32、
         # 以及 pkl/特征/scaler 任一未就绪或推理异常都会令 xgboost 缺键）。
-        # 只告警不改任何概率/标签：缺 XGB 时 meta 已按实际可用子模型融合。
+        # 只告警不改任何概率/标签：缺 XGB 时 meta-learner 必然返回 None
+        # （apply_stacking_meta_learner 要求 5/5 全可用），实际走固定权重 Stacking
+        # （C-20261026-218 订正：旧注释「meta 已按实际可用子模型融合」与实现不符）。
         _xgb_p = sub_probs.get('xgboost')
         if _xgb_p is None or not all(isinstance(_xgb_p.get(k), (int, float)) for k in ('win', 'draw', 'lose')):
             log_model('WDL模型', '哨兵',
@@ -1567,7 +1812,11 @@ class WDLPredictor:
                           f'新决策={wdl_pred} 新置信度={conf*100:.1f}%'
                           + (' [熔断]' if upset_alert_flag else ''))
         except Exception as _e:
-            log_model('WDL模型', '冷门调整', f'upset_risk_score 计算失败（降级不调整）: {_e}', 'warn')
+            # C-20261026-222 冻结边界例外条款首次适用：零行为文本订正
+            # 原日志写 "upset_risk_score 计算失败"——实际失败点是 L1549 的
+            # apply_inference_confidence_adjustment 调用（compute_upset_risk_score
+            # 在 L1535 已成功返回），文案误导运维误判根因
+            log_model('WDL模型', '冷门调整', f'apply_inference_confidence_adjustment 抛异常（降级不调整概率，仅 upset_risk_score={upset_risk_score_val:.3f} 照常写回）: {_e}', 'warn')
 
         return {
             'home_prob': float(final_hp),
@@ -2057,16 +2306,34 @@ class HandicapPredictor:
                 v2_mat = get_serving_feature_matrix()
                 _date = match.get('match_date') or match.get('match_time', '')[:10]
                 _key = "{}_{}_{}".format(_date, home_team, away_team)
+                # C-20261101-003: 键口径兜底——serving 矩阵 index = matches.match_id，
+                # 26/27 赛季多数场次用中文队名（如 2026-11-01_拜仁慕尼黑_多特蒙德），
+                # 而本场 match dict 可能带英文名（如 FC Bayern München），导致 43 维
+                # 命中失败降级为 0。英文键未命中时用归一化中文键再试一次。
+                _row = None
                 if _key in v2_mat.index:
-                    _row = v2_mat.loc[_key]
+                    _row, _hit_key = v2_mat.loc[_key], _key
+                else:
+                    try:
+                        from feature_utils import normalize_team_name as _norm
+                        _cn_home, _cn_away = _norm(home_team), _norm(away_team)
+                    except Exception:
+                        _cn_home, _cn_away = home_team, away_team
+                    _key_cn = "{}_{}_{}".format(_date, _cn_home, _cn_away)
+                    if _key_cn in v2_mat.index:
+                        _row, _hit_key = v2_mat.loc[_key_cn], _key_cn
+                if _row is not None:
+                    if getattr(_row, 'ndim', 1) > 1:  # 同一 match_id 有重复行
+                        _row = _row.iloc[0]
                     _hist_cols = (V2_FEATURE_GROUPS['form'] + V2_FEATURE_GROUPS['rest']
                                   + V2_FEATURE_GROUPS['cards'] + V2_FEATURE_GROUPS['opponent_lag'])
                     hist43 = {c: float(_row[c]) for c in _hist_cols}
                     log_model('T-005 v3', '特征构造',
-                              '43维历史特征命中 v2 训练口径矩阵 (key=%s)' % _key)
+                              '43维历史特征命中 v2 训练口径矩阵 (key=%s)' % _hit_key)
                 else:
                     log_model('T-005 v3', '特征构造',
-                              'v2 矩阵未命中 key=%s，43维降级为0' % _key, 'warning')
+                              'v2 矩阵未命中 key=%s (中文键 %s)，43维降级为0'
+                              % (_key, locals().get('_key_cn', '-')), 'warning')
             except Exception as _e:
                 log_model('T-005 v3', '特征构造',
                           'v2 历史特征供给异常: %s，43维降级为0' % _e, 'warning')
@@ -2077,10 +2344,9 @@ class HandicapPredictor:
         # Elo 特征
         elo_ratings = elo_data.get('elo_ratings', {})
         elo_momentum = elo_data.get('elo_momentum', {})
-        home_elo = elo_ratings.get(home_team, 1500)
-        away_elo = elo_ratings.get(away_team, 1500)
-        home_mom = elo_momentum.get(home_team, 0)
-        away_mom = elo_momentum.get(away_team, 0)
+        # C-20261216-002 (B1): 查表审计，取值与原四处 dict.get 完全一致
+        home_elo, away_elo, home_mom, away_mom, _ = _elo_lookup_with_audit(
+            home_team, away_team, elo_ratings, elo_momentum, caller='T005v3')
 
         elo_diff = home_elo - away_elo
         elo_feats = {
@@ -2241,6 +2507,9 @@ class ScorePredictor:
                 fused = CalcEngine.fuse_score_predictions(poisson_probs, mc_probs, score_odds_dict,
                                                           T006_POISSON_WEIGHT, T006_MC_WEIGHT, T006_SCORE_ODDS_ALPHA)
 
+                # C-20261215-014 P0-2: 保留 WDL 重加权前的原始网格 Top5（仅披露对照用，不改交付）
+                _sorted_raw = sorted(fused.items(), key=lambda x: x[1], reverse=True)
+
                 # C-20260823-019: WDL→比分 重要性重加权
                 # 当 WDL Stacking 预测结果与 Poisson 比分分布不一致时（如 WDL=主胜 但 最可能比分=1:1），
                 # 用 WDL 概率对 score 分布做重要性重加权，使比分预测与 WDL 方向一致
@@ -2331,6 +2600,7 @@ class ScorePredictor:
 
                 return {
                     'top5': [{'score': sc, 'prob': pr} for sc, pr in sorted_probs[:5]],
+                    'raw_top5': [{'score': sc, 'prob': pr} for sc, pr in _sorted_raw[:5]],
                     'most_likely': sorted_probs[0][0] if sorted_probs else 'N/A',
                     'most_likely_prob': sorted_probs[0][1] if sorted_probs else 0.0,
                     'method': (f'T-006 v4 (Poisson+DC+MC+赔率融合, λ={lambda_home:.2f}/{lambda_away:.2f})'
@@ -2559,6 +2829,8 @@ class PredictionCore:
                     "lambda_away": round(lambda_away_raw, 4),
                 }
                 result['lambda_trace'] = lambda_trace
+                # C-20261216-002 (B1): Elo 查表审计改在 WDL 腿预测后写入
+                # （原此处直接引用 WDLPredictor 局部变量会 NameError，已修正）
                 # C-20260924-077: 比赛条件因子（伤病/核心球员/天气）调整 λ
                 # 对齐 prediction-engine.js calcLambdaMatch 语义：
                 #   attack = base_attack * injury * keyPlayer * weather_attack
@@ -2644,6 +2916,8 @@ class PredictionCore:
         # 1. WDL 胜平负预测 (6模型 Stacking)
         print(f"\n--- WDL 胜平负预测 ('谁赢') ---")
         result['wdl'] = self.wdl_predictor.predict(match, odds_data, self.models['t005'], is_mock)
+        # C-20261216-002 (B1): 取回 WDL 腿写入的 Elo 查表审计（模块级单线程通道，含 snapshot_meta）
+        result['elo_trace'] = dict(_LAST_ELO_TRACE.get('WDL_final') or {}) or None
 
         # 2. T-005 v3 让球预测
         print(f"\n--- T-005 v3 让球预测 ('赢多少') ---")
@@ -2756,6 +3030,22 @@ class PredictionCore:
         # 4. 总进球预测
         print(f"\n--- 总进球预测 ---")
         result['tg'] = self.tg_predictor.predict(odds_data, lambda_home, lambda_away)
+
+        # C-20261217-015 (P0.6): λ 溯源追加——纯读、零数值影响。
+        # 目的：把 §四（score）与 §五（tg）各自实际使用的 λ 落成结构化字段，
+        # 使「报告两处 λ 为何不同」可直接对拍，无需再靠 method 字符串反推。
+        # ⚠️ 不得覆盖：L2831 已由 P1-13 写入 A-002 trace（赛后复盘依赖），此处仅追加键。
+        if not isinstance(result.get('lambda_trace'), dict):
+            result['lambda_trace'] = {}
+        result['lambda_trace']['score_lambda'] = [
+            (result.get('score') or {}).get('lambda_home'),
+            (result.get('score') or {}).get('lambda_away'),
+        ]
+        result['lambda_trace']['tg_lambda'] = [
+            (result.get('tg') or {}).get('lambda_home'),
+            (result.get('tg') or {}).get('lambda_away'),
+        ]
+        result['lambda_trace']['tg_input_lambda'] = [lambda_home, lambda_away]
 
         # C-20260921-036: TG λ 校准 Shadow 双算——仅写 result['_shadow_tg_calib'] 供批量层
         # 落 reports/tg_calib_shadow.jsonl；不展示、不落 model_predictions；try/except 全隔离。

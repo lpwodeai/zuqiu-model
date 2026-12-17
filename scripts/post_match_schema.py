@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS post_match_review (
     score_top1_hit  INTEGER,
     score_top5_cover INTEGER,
     hcp_correct     INTEGER,
+    hcp_push        INTEGER,         -- G13/C-20261214-020：走水(退款)标记 0/1；决定性口径剔除
     tg_correct      INTEGER,         -- 旧：大小球正确（停用）
     tg_top1_hit     INTEGER,         -- C-20260921-035：精确进球 Top1 命中 0/1
     tg_top3_cover   INTEGER,         -- C-20260921-035：Top3 覆盖 0/1
@@ -122,7 +123,7 @@ REVIEW_WRITABLE_COLS = [
     "actual_score", "actual_half_score", "actual_wdl", "actual_hcp", "actual_tg",
     "pred_wdl", "pred_wdl_probs", "pred_score_top1", "pred_score_top5",
     "pred_hcp", "pred_tg", "pred_tg_top1", "pred_tg_top3",
-    "wdl_correct", "score_top1_hit", "score_top5_cover", "hcp_correct",
+    "wdl_correct", "score_top1_hit", "score_top5_cover", "hcp_correct", "hcp_push",
     "tg_correct", "tg_top1_hit", "tg_top3_cover",
     "single_rps", "single_logloss", "prob_rank",
     "attribution_json", "confidence_level", "data_quality_score",
@@ -406,6 +407,7 @@ def main() -> None:
 
     conn = sqlite3.connect(str(ODDS_DB))
     conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA foreign_keys = ON")
     try:
         ensure_post_match_schema(conn)
         ensure_prematch_quality_schema(conn)

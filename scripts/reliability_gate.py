@@ -92,7 +92,7 @@ def load_predictions(conn: sqlite3.Connection, model_name: str) -> list:
         """,
         (model_name,),
     )
-    grids = defaultdict(lambda: np.zeros((6, 6)))
+    grids = defaultdict(lambda: np.zeros((8, 8)))
     for mid, h, a, p in cur.fetchall():
         if p is None:
             continue
@@ -100,9 +100,9 @@ def load_predictions(conn: sqlite3.Connection, model_name: str) -> list:
 
     rows = []
     for mid, g in grids.items():
-        ph = float(g[np.tril_indices(6, -1)].sum())  # h > a
+        ph = float(g[np.tril_indices(8, -1)].sum())  # h > a
         pd = float(np.trace(g))
-        pa = float(g[np.triu_indices(6, 1)].sum())   # h < a
+        pa = float(g[np.triu_indices(8, 1)].sum())   # h < a
         rows.append((mid, ph, pd, pa))
     return rows
 

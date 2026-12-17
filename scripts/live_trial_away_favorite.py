@@ -102,7 +102,10 @@ def load_odds500_upcoming(conn, today, end_day):
 def load_wdl_last(conn):
     """wdl_history 每 match_id 末条快照 -> 双索引：
     {归一化中文 key: (win_a, draw, win_b)} 精确匹配；
-    {(norm_home, norm_away): {date: odds_tuple}} 日期容差匹配（竞彩官方日 vs 当地日，±1 天）。"""
+    {(norm_home, norm_away): {date: odds_tuple}} 日期匹配。
+    C-20261214-005：索引日期改 canonical_date（列值优先、缺失回退前缀）——
+    wdl 键前缀可能是旧日（如 EN 键 12-11 实为 12-14 场），统一锚到权威日。"""
+    from match_identity import canonical_date
     rows = conn.execute(
         "SELECT match_id, win_a, draw, win_b, timestamp FROM wdl_history "
         "WHERE win_a > 1 AND win_b > 1 AND draw > 1 "
@@ -118,8 +121,9 @@ def load_wdl_last(conn):
         date, rest = parts[0], parts[1]
         h, a = rest.rsplit("_", 1)
         nh, na = normalize_team_name(h), normalize_team_name(a)
-        out[f"{date}_{nh}_{na}"] = (wa, dr, wb)
-        pair.setdefault((nh, na), {})[date] = (wa, dr, wb)
+        cdate = canonical_date(conn, mid) or date
+        out[f"{cdate}_{nh}_{na}"] = (wa, dr, wb)
+        pair.setdefault((nh, na), {})[cdate] = (wa, dr, wb)
     return out, pair
 
 
@@ -193,20 +197,8 @@ def settle_pending(ledger, conn):
 
 
 # ── 投注单生成 ─────────────────────────────────────────
-def _candidate_dates(mdate):
-    """竞彩官方日 vs 500.com 当地日允许 ±1 天错位。"""
-    cands = {mdate}
-    try:
-        d = datetime.strptime(mdate, "%Y-%m-%d")
-        cands.add((d - timedelta(days=1)).strftime("%Y-%m-%d"))
-        cands.add((d + timedelta(days=1)).strftime("%Y-%m-%d"))
-    except ValueError:
-        pass
-    return cands
-
-
 def _match_away_odds(m, wdl, wdl_pair):
-    """返回 (win_a, draw, win_b)；先精确 key，再按队名 + 日期容差。"""
+    """返回 (win_a, draw, win_b)；先精确 key，再按队名 + 权威日（两侧已统一 canonical）。"""
     cn_key = f"{m['match_date']}_{normalize_team_name(m['home_cn'])}_{normalize_team_name(m['away_cn'])}"
     if cn_key in wdl:
         return wdl[cn_key]
@@ -214,10 +206,7 @@ def _match_away_odds(m, wdl, wdl_pair):
     by_date = wdl_pair.get(pair_key)
     if not by_date:
         return None
-    for cd in _candidate_dates(m["match_date"]):
-        if cd in by_date:
-            return by_date[cd]
-    return None
+    return by_date.get(m["match_date"])
 
 
 def build_slip(upcoming, wdl, pred, ledger, today):

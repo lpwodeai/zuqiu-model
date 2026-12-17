@@ -78,15 +78,24 @@ def build_score_grid(lh, la):
 
 
 def solve_lambda_core(p_home, p_away, total):
+    # C-20261101-001: 修正两处确定性缺陷
+    # 1) ex_win_diff 原为 P(home)-P(draw∪away)（=2·P(home)-P(home∪away∪draw)），
+    #    与 target=P(home win)-P(away win) 口径不符，导致反演永远偏小、停在边界；
+    # 2) 二分边界固定 ±2.0，让大热门（目标差>0.64）无法收敛，λ 被钉死在
+    #    total/2±2.0；改为随总量自适应 d≤total-0.30（两侧 λ≥0.15，总量守恒）。
     target = max(-0.999, min(0.999, (p_home - p_away)))
-    lo, hi = -2.0, 2.0
+    _total = max(0.3, float(total))
+    d_max = max(0.3, _total - 0.30)
+    lo, hi = -d_max, d_max
 
     def ex_win_diff(d):
-        lh = max(0.15, (total + d) / 2.0)
-        la = max(0.15, (total - d) / 2.0)
+        lh = max(0.15, (_total + d) / 2.0)
+        la = max(0.15, (_total - d) / 2.0)
         ph = sum((h > a) * _p(h, lh) * _p(a, la)
                  for h in range(MAXG + 1) for a in range(MAXG + 1))
-        return ph - (1 - ph)  # Pwin_home - Pwin_away
+        pa = sum((a > h) * _p(h, lh) * _p(a, la)
+                 for h in range(MAXG + 1) for a in range(MAXG + 1))
+        return ph - pa  # Pwin_home - Pwin_away
     for _ in range(45):
         mid = (lo + hi) / 2.0
         if ex_win_diff(mid) > target:
@@ -94,7 +103,7 @@ def solve_lambda_core(p_home, p_away, total):
         else:
             lo = mid
     d = (lo + hi) / 2.0
-    return max(0.15, min(6.0, (total + d) / 2.0)), max(0.15, min(6.0, (total - d) / 2.0))
+    return max(0.15, min(6.0, (_total + d) / 2.0)), max(0.15, min(6.0, (_total - d) / 2.0))
 
 
 def implied_total(score_odds):

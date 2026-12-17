@@ -350,6 +350,43 @@ def analyze_match_score(match_id):
 
 SCORE_MODEL_NAME = "t006_score_predictor_v5"
 
+
+def _canonicalize_to_matches_anchor(conn, match_id):
+    """C-20261105-032: v5 网格落库前 match_id → matches 既有身份归一（CN 键优先）。
+
+    背景：v5 全网格日常落库用 `{date}_{home_en}_{away_en}` 裸拼 EN 键直写
+    （C-20261006-005 接入日常链），绕过主预测路径（C-20261021-176 B2）与子模型
+    路径（C-20261105-021）的 canonical 自愈，同场 t006 行落无锚 EN 键、主预测
+    行落 CN 键 → serving 双计（2026-11-08 实锤 8 键 × 67 行再生）。
+
+    规则：按 (match_date, 归一主客队名) 在 matches 找同日同对阵既有行，收集后
+    统一按 CN 优先排序取第一（不依赖存储顺序；同日 EN+CN 双身份强制收敛 CN 权威锚；
+    传入键为唯一身份时返回自身 = 幂等）。未命中/解析失败/异常一律原键返回
+    （零风险回退，不阻断落库）。
+    """
+    try:
+        parts = str(match_id).split("_", 2)
+        if len(parts) != 3 or len(parts[0]) != 10:
+            return match_id
+        md, h_raw, a_raw = parts
+        from team_names import normalize_team_name as _n
+        h, a = _n(h_raw), _n(a_raw)
+        if not h or not a:
+            return match_id
+        hits = []
+        for mid, ht, at in conn.execute(
+                "SELECT match_id, home_team, away_team FROM matches WHERE match_date=?",
+                (md,)).fetchall():
+            if _n(ht) == h and _n(at) == a:
+                hits.append(mid)
+        if not hits:
+            return match_id
+        hits.sort(key=lambda m: (not any("\u4e00" <= c <= "\u9fff" for c in m), m))
+        return hits[0]
+    except Exception:
+        return match_id
+
+
 def save_score_prediction(conn, match_id, analysis, model_name=SCORE_MODEL_NAME):
     """将 score 预测产物幂等落库到 model_predictions（C2 遗留项③ 接入方案）。
 
@@ -361,6 +398,9 @@ def save_score_prediction(conn, match_id, analysis, model_name=SCORE_MODEL_NAME)
     幂等：INSERT OR IGNORE + UNIQUE(match_id, model_name, prediction_type)（已建索引）。
     WDL 产物（WDL_home 等）由统一报告生成器写入，此处只管比分维度。
     """
+    # C-20261105-032: 写入侧键归一（与主预测 C-176 B2 / 子模型 C-20261105-021 同源）——
+    # EN 裸拼键命中 matches 既有身份时改写为 CN 权威锚；未命中原键返回，不阻断落库。
+    match_id = _canonicalize_to_matches_anchor(conn, match_id)
     insert = ("INSERT OR IGNORE INTO model_predictions "
               "(match_id, model_name, prediction_type, prediction, probability, confidence, timestamp) "
               "VALUES (?, ?, ?, ?, ?, ?, ?)")

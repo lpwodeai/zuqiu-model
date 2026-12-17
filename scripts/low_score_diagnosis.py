@@ -8,7 +8,9 @@
 
 数据来源：
   - model_predictions（model_name='t006_score_predictor_v5'）：
-      Score_grid_H_A → 0..5 × 0..5 共 36 格比分概率（每场概率和≈1）
+      Score_grid_H_A → 入库比分网格（每场概率和≈1）
+        口径随日期变化：2026-10-06 前为 0..5（36 格），之后为 0..7（64 格）
+        见 C-20261217-006/007；本模块按实际格数自适应，不再假定 0..5
       Lambda_home / Lambda_away → 模型 λ 进球期望
   - matches.actual_score → 实际比分（"H:A" 字符串，覆盖中/英文赛季 match_id）
 
@@ -114,8 +116,16 @@ def load_score_predictions(db_path):
 
 
 def prob_of(grid, h, a):
-    """取格子概率，越界（比分超出 5）返回 0。"""
-    return float(grid.get((h, a), 0.0)) if 0 <= h <= 5 and 0 <= a <= 5 else 0.0
+    """取格子概率。
+
+    C-20261217-007（C2 尾项）：**不再限定 0..5**。入库网格自 2026-10-06 起为 0..7
+    （64 格），此前为 0..5（36 格）；旧的 `0 <= h <= 5` 断言会把 6、7 球格静默读成 0，
+    导致近期场次的低比分/总进球诊断出现口径偏移。
+    越界与缺失一律返回 0，范围由 grid 自身决定。
+    """
+    if h < 0 or a < 0:
+        return 0.0
+    return float(grid.get((h, a), 0.0))
 
 
 def diagnose_low_score(rows):

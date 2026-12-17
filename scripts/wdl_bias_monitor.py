@@ -14,7 +14,7 @@ WDL 平局 bias 月度监控（协议 docs/wdl_market_blend_protocol_20261006.md
 
 监控项（协议 §9.1）：
   - 全窗 bias 双锚（t-24h / noon）= 生产落库 WDL_draw − wdl_history 去水平局隐含
-  - fresh-150 样本计数（预注册 2026-10-06，FRESH_START=2026-10-07）
+  - fresh-150 样本计数（v2 窗口 = 预测 ts ≥ 2026-11-04 08:49；旧窗已 peek 仅描述）
   - 分联赛 bias 观察 + 分月趋势（漂移侦测），附 SE（C-012 统计功效教训）
 """
 import os, sys, sqlite3
@@ -27,13 +27,16 @@ sys.path.insert(0, SCRIPT_DIR)
 
 from market_caliber_draw_diag import mkt_wdl_draw, NOON_CUT
 from market_benchmark_hc import build_en2cn, _norm
+from model_anchors import FRESH_150_V2_START  # SSOT（C-235），锚点唯一定义处；v2 窗口（C-013 窗口重置）
 
 DB_PATH = os.path.join(PROJECT_DIR, 'data', 'odds.db')
 LOG_PATH = os.path.join(PROJECT_DIR, 'reports', 'wdl_bias_monitor_log.md')
 LEAGUES = ('英超', '西甲', '意甲', '德甲', '法甲')
 WINDOW_START = '2026-08-22'      # C-009 口径窗口起点
-FRESH_START = '2026-10-07'       # 预注册 C-20261006-013（10-06）次日起算 fresh-150
+FRESH_START = FRESH_150_V2_START  # C-013 窗口重置 v2（预测 ts ≥ 2026-11-04 08:49）；旧窗已 peek 仅描述
 FRESH_TARGET = 150
+MIN_N_FOR_TRIGGER = 100          # 正式触发（黄/红线月度复核）需市场快照配对 ≥ 100 场；
+                                  # 低于此门槛的读数 = 观察值，不构成正式触发（C-20261104-002）
 YELLOW, RED = 0.015, 0.020       # 黄线/红线（协议 §9.1），仅显示用
 
 
@@ -65,21 +68,50 @@ def load_targets(conn):
                 (*LEAGUES, WINDOW_START)).fetchall()]
 
 
+def _resolve_cn_id(conn, t, en2cn):
+    """键语言回退：匹配 matches 行到 wdl_history 的 cn_id（C-20261115 修复）。
+
+    背景：matches 表键语言混存（中文键 / 英文键），旧实现只走 en2cn 组合，
+    中文键行 en2cn 查不到 → 全窗 336/517 无法配对（监控器失明）。
+    优先级：直连 match_id → en2cn 组合 → match_id_mapping 桥接。
+    同族实现见 C-20261016-110 resolve_matches_row。
+    """
+    date = t['date']
+    cands = [t['match_id']]
+    hc = en2cn.get(_norm(t['home_en']))
+    ac = en2cn.get(_norm(t['away_en']))
+    if hc and ac:
+        cands.append(f"{date}_{hc}_{ac}")
+    for r in conn.execute("SELECT sh_match_id FROM match_id_mapping WHERE matches_match_id=?",
+                          (t['match_id'],)):
+        cands.append(r['sh_match_id'])
+    for cid in cands:
+        if cid and conn.execute("SELECT 1 FROM wdl_history WHERE match_id=? LIMIT 1",
+                                (cid,)).fetchone():
+            return cid
+    return None
+
+
 def collect(conn):
     targets = load_targets(conn)
     en2cn = build_en2cn(conn)
-    prod = {r['match_id']: float(r['probability']) for r in conn.execute(
-        "SELECT match_id, probability FROM model_predictions "
-        "WHERE model_name='generate_unified_report_v2.0' AND is_replay=0 "
-        "AND prediction_type='WDL_draw'")}
+    # 同时取最大预测时间戳：v2 窗口按预测生成时间戳过滤（非比赛日），旧实现任意取一行
+    prod, prod_ts = {}, {}
+    for r in conn.execute(
+            "SELECT match_id, probability, COALESCE(CAST(timestamp AS TEXT), '') AS ts "
+            "FROM model_predictions "
+            "WHERE model_name='generate_unified_report_v2.0' AND is_replay=0 "
+            "AND prediction_type='WDL_draw' ORDER BY timestamp ASC"):
+        prod[r['match_id']] = float(r['probability'])
+        if r['ts']:
+            prod_ts[r['match_id']] = r['ts']
 
-    rows, chk, chk_fail = [], 0, 0
+    rows, chk, chk_fail, unresolved = [], 0, 0, 0
     for t in targets:
-        hc = en2cn.get(_norm(t['home_en']))
-        ac = en2cn.get(_norm(t['away_en']))
-        if not hc or not ac:
+        cn_id = _resolve_cn_id(conn, t, en2cn)
+        if not cn_id:
+            unresolved += 1
             continue
-        cn_id = f"{t['date']}_{hc}_{ac}"
         p_noon = mkt_wdl_draw(conn, cn_id, t['date'])[0]
         p_t24 = _mkt_wdl_draw_t24(conn, cn_id, t['date'])
         # 等价自检：noon 口径下本地变体必须与 C-009 实现逐场一致（去水逻辑无漂移）
@@ -100,8 +132,9 @@ def collect(conn):
         pd_ = prod.get(t['match_id'])
         if p_noon is not None:
             rows.append({'date': t['date'], 'league': t['league'], 'pd': pd_,
+                         'pd_ts': prod_ts.get(t['match_id']),
                          'mkt_noon': p_noon, 'mkt_t24': p_t24})
-    return rows, chk, chk_fail
+    return rows, chk, chk_fail, unresolved
 
 
 def bias_stats(pairs):
@@ -131,12 +164,13 @@ def main():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
 
-    rows, chk, chk_fail = collect(conn)
+    rows, chk, chk_fail, unresolved = collect(conn)
     if chk_fail > 0:
         print(f'[ABORT] 等价自检失败 {chk_fail}/{chk}：本地 t-24h 变体与 C-009 实现口径漂移，禁止继续')
         conn.close()
         return
     print(f'等价自检 PASS（{chk} 场 noon 口径逐场一致）')
+    print(f'键解析: 目标 {len(rows) + unresolved} 场，无法配对 {unresolved} 场')
 
     has_prod = [r for r in rows if r['pd'] is not None]
     print(f'配对场次（有市场快照）: {len(rows)}，其中含生产落库 p_draw: {len(has_prod)}')
@@ -146,7 +180,7 @@ def main():
     st_t24 = bias_stats([(r['pd'], r['mkt_t24']) for r in has_prod if r['mkt_t24'] is not None])
 
     # fresh-150 计数（有生产落库才计入——γ 作用对象是落库值）
-    fresh = [r for r in has_prod if r['date'] >= FRESH_START]
+    fresh = [r for r in has_prod if (r['pd_ts'] or '') >= FRESH_START]
     fresh_noon = [(r['pd'], r['mkt_noon']) for r in fresh]
     fresh_st = bias_stats(fresh_noon)
 
@@ -161,11 +195,15 @@ def main():
     per_league = group_stats(lambda r: r['league'])
     per_month = group_stats(lambda r: r['date'][:7])
 
-    # 黄/红线对照（仅显示）
+    # 黄/红线对照（仅显示 + n 门槛 —— MIN_N_FOR_TRIGGER 才正式触发月度复核）
     def line_of(s):
         if s is None:
             return 'n/a'
         m = max(abs(s['bias']), abs(fresh_st['bias']) if fresh_st else 0)
+        n_ok = len(has_prod) >= MIN_N_FOR_TRIGGER
+        if not n_ok:
+            return (f'观察值（配对 n={len(has_prod)} < {MIN_N_FOR_TRIGGER} 触发门槛，'
+                    f'|bias|={m*100:.2f}pp）')
         if m >= RED:
             return f'**红线对照 ≥2.0pp（max {m*100:.2f}pp）— 按协议 §9.1 走月度复核确认流程**'
         if m >= YELLOW:

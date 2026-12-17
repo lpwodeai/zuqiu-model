@@ -559,7 +559,10 @@ def save_production_models(draw_model, dir_model, feature_cols, test_metrics,
     with open(TRIGGER_FILE, 'w', encoding='utf-8') as f:
         json.dump(trigger_clean, f, ensure_ascii=False, indent=2)
 
-    # 更新最新模型指针
+    # C-20261019-151 N5 修复：latest_model.json 指针不在此写入——
+    # 改由 main() 末尾（脚本确定成功结束前）落盘，避免函数返回后任何步骤崩溃
+    # （如控制台编码/print 异常）导致「runner 判 failed 但指针已前进」的语义矛盾。
+    # 构造 latest 指针载荷并随返回值上抛，由 main() 完成最终写入。
     latest = {
         'latest_version': timestamp,
         'updated_at': datetime.now().isoformat(),
@@ -575,8 +578,6 @@ def save_production_models(draw_model, dir_model, feature_cols, test_metrics,
             'class_weight_ratio': OPTIMAL_CLASS_WEIGHT_RATIO,
         }
     }
-    with open(LATEST_MODEL_FILE, 'w', encoding='utf-8') as f:
-        json.dump(latest, f, ensure_ascii=False, indent=2)
 
     logger.info(f"✅ 产物保存完成:")
     logger.info(f"   Draw检测器: {draw_path}")
@@ -584,7 +585,6 @@ def save_production_models(draw_model, dir_model, feature_cols, test_metrics,
     logger.info(f"   元数据: {meta_path}")
     logger.info(f"   评估报告: {report_path}")
     logger.info(f"   部署触发器: {TRIGGER_FILE}")
-    logger.info(f"   最新模型指针: {LATEST_MODEL_FILE}")
 
     return {
         'draw_path': draw_path,
@@ -592,6 +592,7 @@ def save_production_models(draw_model, dir_model, feature_cols, test_metrics,
         'meta_path': meta_path,
         'report_path': report_path,
         'trigger_path': TRIGGER_FILE,
+        'latest_pointer': latest,
     }
 
 
@@ -673,11 +674,32 @@ def main():
     print(f"  生产就绪: ✅ 是（校准窗口径门禁通过，对齐 drawfix C-002 协议）")
     print(f"\n  产物路径:")
     for name, path in paths.items():
+        if name == 'latest_pointer':
+            continue
         print(f"    {name}: {path}")
     print(f"\n  自动重训触发器:")
     print(f"    - 每周一早8:00自动触发重训")
     print(f"    - 新数据入库时自动检查重训条件")
     print(f"    - 性能门禁: 校准窗召回≥0.30 且 偏差≤2pp（C-20261013-069 对齐 drawfix）")
+
+    # C-20261019-151 N5 修复：latest_model.json 指针在脚本确定成功结束前的最后一步写入。
+    # 至此之后无任何可能崩溃的语句，保证「指针前进 ⇔ 脚本 returncode=0」严格一致；
+    # 若脚本在此前任何位置崩溃（含上方 print 的编码异常），指针保持旧值不前进。
+    # C-20261130-005 合并写：原全量 'w' 覆盖会把文件里非本脚本写入的键一并抹掉
+    # （WDL 产品线的 wdl 子键、C-20261130-003 的 scope/note 标注）。
+    # 改为 load → 用 latest_pointer 覆盖其自身负责的键 → 写回，其余键原样保留。
+    # 读取失败时回退空 dict，行为等同原覆盖写；仍在最后一步执行，不破坏 N5 不变量。
+    try:
+        with open(LATEST_MODEL_FILE, 'r', encoding='utf-8') as f:
+            _existing = json.load(f)
+        if not isinstance(_existing, dict):
+            _existing = {}
+    except (OSError, ValueError):
+        _existing = {}
+    _existing.update(paths['latest_pointer'])
+    with open(LATEST_MODEL_FILE, 'w', encoding='utf-8') as f:
+        json.dump(_existing, f, ensure_ascii=False, indent=2)
+    logger.info(f"   最新模型指针: {LATEST_MODEL_FILE}")
 
 
 if __name__ == "__main__":
