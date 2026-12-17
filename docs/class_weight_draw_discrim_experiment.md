@@ -1,6 +1,24 @@
 # C-20261013-072 实验登记：class_weight 网格重训 → 平局判别力影子实验
 
-> 登记时间：2026-10-13
+> **【已结案 · 作废】（C-20261019-149，红线拥有者拍板 2026-10-19）**
+> N1 语义核实（C-20261019-147）裁决：本实验**实现偏离登记**——登记目标=WDL **平局**判别力
+> （change_log C-072 首条原文「P0 WDL 平局判别力影子实验」「重训 WDL Stacking」），
+> 实际实现=T-005 让球**走水**判别力（E.train_draw_model 走水检测器 + HandicapPredictor stash
+> + JOIN actual_handicap）。根因=draw 一词双关（走水 vs 平局，仅 line=0 语义重合）。
+> 附带落空：①四门禁评测脚本 scripts/class_weight_shadow_eval.py 从未创建；
+> ②登记拟新增的 WDL 版 wdl_draw_recall_shadow.py 从未存在；
+> ③stash 位于 C-068 hcp_line=None 短路之后，未开让球场次（~68%）静默跳过。
+> 处置：config 双开关关闭（active/shadow_enabled=false）、候选 pkl 归档至
+> assets/archive/shadow_class_weight_closed_20261019/、§15.3 红线 2 豁免即时收回
+> （豁免对象=WDL 平局加权，与本实现不对应，自始悬空）。
+> reports/class_weight_shadow.jsonl 84 行保留存档（走水语义数据，对 WDL 目标零价值）。
+> **样本代际注记（C-20261028-235）**：该 84 行样本 100% 为前 A 版代（gen_time 全部落在
+> S2 段 2026-10-14~10-18，早于 A 版锚 2026-10-19 12:25）。任何对这 84 行的四门禁读数，
+> 一律按「纯前 A 版样本」定性，不得外推至 A 版代。
+> WDL 平局判别力如仍值得做，须独立重新立项（候选训练占重训窗口，影子积累在窗外）。
+> 本文档以下内容为历史存档，不再具有授权效力。
+
+---> 登记时间：2026-10-13
 > 红线拥有者：用户（拍板豁免 §15.3 红线 2 + §8.2/§13.4「重训禁平局加权」）
 > 实验代号：P0-DrawDiscrim-ClassWeight
 > 实验形态：**训练 + 影子接入，不含任何切换决策**

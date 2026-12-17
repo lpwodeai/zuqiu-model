@@ -186,7 +186,7 @@
   - **P1（可选，需用户发令）**：探索 0.35~0.40 权重。权重收益比校准方法大一个量级，是更值得探索的方向。但须在 B3 Shadow 门禁通过后、或与 B3 并行做独立离线实验（单一变量原则）。
   - **P2（低优先，条件触发）**：isotonic/temperature scaling 替代 mean-ratio factor。**触发条件**：Shadow 累积数百场后 B3 高桶 gap 仍 >0.10 且有继续收敛需求时才做。无此条件不得启动。
   - **【禁止】联合上线 factor+Shin**：C-041 已证伪——高桶 gap 0.201 退化 + Brier p=0.113 不显著。
-  - **【禁止】在 B3 Shadow 门禁通过前改动生产 `w_odds` 或 `tg_calibration.enabled`**：生产恒 w_odds=0.15、enabled=false。
+  - **【禁止】在 B3 Shadow 门禁通过前改动生产 `w_odds` 或 `tg_calibration.enabled`**：生产恒 w_odds=0.15、enabled=false。**【订正 C-20261023-198】本条已被 C-102 消耗：2026-09-26 起生产 w_odds=0.30，"恒 0.15"为历史时态；原文保留不改写（C-142 双列标注惯例）。**
 
 **odds.db 内 Understat 表结构（2026-08-22 新增，第三数据源）：**
 - understat_match_team_stats: 比赛级 xG（match_id, 主客队, 比分, xG, forecast 胜平负概率）
@@ -464,7 +464,7 @@ Windows 计划任务（5 项 Ready + 1 项脚本就绪待注册）：
 | SoccerModel_P0ELiveTrial | 每日 12:00 | P0-E 实盘验证六步编排（`run_daily_p0e.py`，--auto-commit） | Ready；台账 0/300（单日候选 0 属预期） |
 | SoccerModel_P1BShadow | 每日 13:00 | P1-B shadow 滚动吸收（`run_shadow_incremental.py --roll`；`setup_shadow_scheduler.py` 管理，`/ru SYSTEM` 非交互登录） | Ready；shadow ab_test_log 28,834 行（配对双跑样本） |
 
-> 运维注意：① P1BShadow 为 `/ru SYSTEM`，若 Python 依赖装在用户 site-packages 可能读不到（需系统级安装或改 `--ru`）；② 任务默认 No Start On Batteries，电池供电会跳过；③ 重新注册用 `scripts/setup_shadow_scheduler.py`（支持 --query/--ru/--password/--st/--python，C-20260911-025）。
+> 运维注意：① P1BShadow 为 `/ru SYSTEM`，若 Python 依赖装在用户 site-packages 可能读不到（需系统级安装或改 `--ru`）；② 任务默认 No Start On Batteries，电池供电会跳过；③ 重新注册用 `scripts/setup_shadow_scheduler.py`（支持 --query/--ru/--password/--st/--python，C-20260911-025）；④ **SportteryLiveCollector**（竞彩赔率时序，`StartBoundary 00:05` + `PT2H` 重复）2026-10-31 已用 get-modify-set 只改 `ExecutionTimeLimit=PT10M`（原缺省 72h + `IgnoreNew` = 卡死会静默跳过 3 天，属 L1"静默卡死"的调度器版）；触发器/身份未动。**挂账（2027-08 前检查单，到期 2027-09-16）**：其 `<Repetition><Duration>P365D</Duration> + StopAtDurationEnd` 到期后仅剩每日 00:05 单轮（部分降级非全停），届时改 `P1D` 按天重置或去掉 duration——需 XML 重注册/重输凭据，故不提前动。
 
 #### 6.3.4 500.com EdgeOne 反爬与亚盘刷新运维（2026-09-12，C-20260912-001/003）
 
@@ -1019,6 +1019,12 @@ PA 同病 ✅、比率列回归 ⏸、shape 漂移 ✅（C-103 结案）、tripw
 
 ### 报告连续性
 修复后新报告 §十"近5场 xG"从 ~0.2 跳到 ~0.7-1.5，历史报告保持旧尺度不回溯——尺度断点=修复上线日。
+
+### 500-regime 三代际纪律（C-20261101-006，用户裁决）
+1. **500.com 赛前补采已常态化挂链**（`0a-pre_500赛前补采`，`scripts/collect_500_prematch.py`）：系 C-224 批 2 冻结项「500 五联赛挂链=输入变化类」的**显式豁免**（forward-only、--days 2 窗、五联赛、不改写赛程、fid 主键覆盖写故代码级拒绝回填 exit 2）。挂载类操作前**必须先核对 C 编号裁决原文**（C-229 教训重申）。
+2. **P1-11 共识 10 维**（`odds500_ouzhi_summary`）直进实时 WDL 特征向量——500 快照新鲜度 = 模型输入新鲜度，不是纯展示层。
+3. **三代际分段**：stale 期（~10-26）/ 应急期（10-27~11-01，两批次预测行识别口径见 change_log C-20261101-006）/ 日常期（11-01 20:00 链起）。**C-013 批 2 / Plan 3 评估必须按段切分，禁止跨段混评**；批 2 重训特征矩阵按「日常期」口径重建。
+4. `odds500_match` 赛程表无日常维护者（缺口挂账批 2）；在 0a-pre 报「待采 0 场」且竞彩兜底场增多时优先怀疑赛程陈旧。
 
 
 

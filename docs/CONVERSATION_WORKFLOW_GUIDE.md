@@ -77,7 +77,7 @@
 | action_plan | T-001~T-003.7 | 100% | 5,252场数据、114维特征、TEAM_NAME_MAP扩充 |
 | **多任务预测** | **T-004/T-005** | **100%** | **T-004总进球+T-005让球v3已完成** |
 | **自动重训** | **三重触发** | **100%** | **定时/数据/周期+性能门禁已部署** |
-| T-006 | 比分预测 | **100%** | **T-006 v5 已完成（C-20260908-022）：去水 WDL 数值求解 λ + IPF 重加权 + 生产 WDL 锚定，Top-1 13.14%** |
+| T-006 | 比分预测 | **[SHADOW ONLY] v5 原型** | **[SHADOW ONLY] T-006 v5（C-20260908-022）：去水 WDL 数值求解 λ（2.6 硬编码）+ IPF 重加权 + 生产 WDL 锚定，Top-1 13.14%。⚠️ v5 仅 shadow 双算（写 result[_shadow_v5]，不展示不落库）。**生产比分路径 = prediction_core ScorePredictor (v4) + unified_prediction_engine（无 IPF，ρ=-0.30 fallback，λ=NEW_SEASON_FIRST_ROUND_AVG_GOALS×hp=3.6×hp）**。[last_verified 2026-10-21, evidence=B] |
 
 ### 0.3 当前生产模型配置
 
