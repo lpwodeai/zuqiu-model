@@ -146,14 +146,16 @@ def save_to_odds_db(match_data: dict, season: str, league_abbr: str) -> bool:
     wdl_map = {"主胜": "胜", "客胜": "负", "平局": "平"}
     actual_wdl = wdl_map.get(match_data.get("actual_wdl", ""), "")
 
-    # 计算 actual_handicap（仅完赛时有意义）
-    actual_handicap = compute_actual_handicap(
-        match_data.get("handicap", 0),
-        match_data.get("actual_score", "")
-    ) if match_data.get("actual_score") else ""
+    # 计算 actual_handicap（仅完赛且已知让球线时有意义）
+    # C-20261219-004：handicap 为 None（竞彩未开让球盘/未解析到 goalLine）时不再按 0 兜底，
+    # 否则会把「平手」写成实际让球赛果。
+    actual_handicap = ""
+    if match_data.get("actual_score") and match_data.get("handicap") is not None:
+        actual_handicap = compute_actual_handicap(
+            match_data["handicap"], match_data["actual_score"])
 
     match_type = build_match_type(league_abbr, season)
-    handicap_val = match_data.get("handicap", 0)
+    handicap_val = match_data.get("handicap")
 
     try:
         # 1. matches 表（C-20260921-043: 智能UPSERT，避免赛前空值覆盖已有赛果）
@@ -274,10 +276,12 @@ def parse_match_list_response(data: dict) -> list:
         is_finished = m.get("matchResultStatus") == "2"
 
         # 盘口值：赛前赛后都有，始终解析
+        # C-20261219-004：goalLine 缺失/不可解析时写 None（原写 0.0），
+        # 0.0 会被展示层当成「平手」盘口，属伪造盘口，危害大于缺失。
         try:
-            handicap = float(m.get("goalLine", "0").replace("+", ""))
+            handicap = float(str(m.get("goalLine", "")).replace("+", ""))
         except (ValueError, TypeError):
-            handicap = 0.0
+            handicap = None
 
         # 赛果：仅完赛后才有
         if is_finished:
@@ -339,7 +343,7 @@ def parse_match_schedule_response(data: dict) -> list:
             odds_list = m.get("oddsList", [])
             had_odds = None
             hhad_odds = None
-            handicap = 0.0
+            handicap = None
             for o in odds_list:
                 pc = o.get("poolCode", "")
                 if pc == "HAD" and o.get("h"):
@@ -347,9 +351,9 @@ def parse_match_schedule_response(data: dict) -> list:
                 elif pc == "HHAD" and o.get("h"):
                     hhad_odds = {"h": o["h"], "d": o["d"], "a": o["a"]}
                     try:
-                        handicap = float(str(o.get("goalLine", "0")).replace("+", ""))
+                        handicap = float(str(o.get("goalLine", "")).replace("+", ""))
                     except (ValueError, TypeError):
-                        handicap = 0.0
+                        handicap = None
 
             # matchStatus: Selling(在售) / Payout(已开奖) / Close(已关闭)
             # 仅采集在售或已开奖（未来比赛为 Selling）

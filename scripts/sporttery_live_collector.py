@@ -148,6 +148,17 @@ def fetch_match_list(target_date: str) -> list:
                 continue
             if s.get("matchStatus") != "Selling":
                 continue
+            # C-20261219-004：赛程接口的 HHAD 已带 goalLine（竞彩整数让球线），
+            # 之前只取队名/时间、丢掉让球线 → matches.handicap 长期缺线（见 save_handicap_line）
+            goal_line = None
+            for o in (s.get("oddsList") or []):
+                if o.get("poolCode") != "HHAD":
+                    continue
+                try:
+                    goal_line = float(str(o.get("goalLine", "")).replace("+", ""))
+                except (TypeError, ValueError):
+                    goal_line = None
+                break
             matches.append({
                 "league": LEAGUE_ID_TO_NAME[lid],
                 "sporttery_match_id": str(s.get("matchId", "")),
@@ -156,6 +167,7 @@ def fetch_match_list(target_date: str) -> list:
                 "match_date": s.get("matchDate", mi.get("businessDate", "")),
                 "match_time": s.get("matchTime", ""),
                 "match_num": s.get("matchNumStr", ""),
+                "goal_line": goal_line,
             })
     return matches
 
@@ -165,8 +177,13 @@ def fetch_match_bonus(sid: str) -> dict:
 
 
 def parse_bonus_response(data: dict) -> dict:
-    """解析 getFixedBonusV1 响应，提取四玩法时序（与 sporttery_collector.parse_fixed_bonus_response 等价）"""
-    result = {"wdl_timing": [], "handicap_timing": [], "total_goals_timing": [], "score_timing": []}
+    """解析 getFixedBonusV1 响应，提取四玩法时序（与 sporttery_collector.parse_fixed_bonus_response 等价）
+
+    C-20261219-004：hhadList 每条都带 goalLine（如 "-1"），原来只取赔率丢掉线；
+    现额外返回 result["goal_line"]（取最新一条非空值），供写 matches.handicap（C-067 线源 SSOT）。
+    """
+    result = {"wdl_timing": [], "handicap_timing": [], "total_goals_timing": [], "score_timing": [],
+              "goal_line": None}
     oh = (data.get("value") or {}).get("oddsHistory") or {}
 
     for item in oh.get("hadList", []):
@@ -177,6 +194,11 @@ def parse_bonus_response(data: dict) -> dict:
             "win_b": float(item.get("a") or 0),
         })
     for item in oh.get("hhadList", []):
+        # goalLine 示例 "-1"/"+1"；逐条覆盖取最新（hhadList 按更新时间升序）
+        try:
+            result["goal_line"] = float(str(item.get("goalLine", "")).replace("+", ""))
+        except (TypeError, ValueError):
+            pass
         result["handicap_timing"].append({
             "timestamp": f"{item.get('updateDate', '')} {item.get('updateTime', '')}",
             "win": float(item.get("h") or 0),
@@ -265,6 +287,88 @@ def save_timing(m: dict, target_date: str) -> dict:
     return stats
 
 
+def _season_of(match_date: str) -> str:
+    """比赛日 → 赛季串（8 月起新赛季，与 prediction_db_writer.derive_season 同口径）。"""
+    y, mo = int(match_date[:4]), int(match_date[5:7])
+    return f"{y}-{y + 1}" if mo >= 8 else f"{y - 1}-{y}"
+
+
+def _to_en(name: str):
+    """中文队名 → canonical EN（team_names）；不可解析时返回 None。"""
+    try:
+        from team_names import normalize_team_name as _en
+        return _en(name) or None
+    except Exception:
+        return None
+
+
+def save_handicap_line(m: dict, goal_line) -> int:
+    """把竞彩 HHAD goalLine 落到 matches.handicap（C-067 线源 SSOT）。
+
+    C-20261219-004 根因：本采集器（定时任务 SportteryLiveCollector + P0E 12:00 链）
+    此前只写 wdl/handicap/total_goals/score 四张时序表，**从不写 matches.handicap**；
+    而报告生成器只认 matches.handicap（C-20261013-067），故 12:00 链路产出的
+    报告让球节整段退化为「竞彩未开让球盘」（12-19 实测 26/28 行为 NULL）。
+
+    写入身份（不新建第二键空间）：
+      1. 已存在行：按「同日期±1 天 + team_name_mapping 归一队名（中/英互认）」原地 UPDATE，
+         中英任一套 match_id 都能命中；
+      2. 全无行：按 prediction_db_writer 同口径（EN canonical 队名 + 联赛+赛季）建行，
+         使随后预测写入经 dedupe 自愈到同一身份。
+    goal_line 为 None（该场未开让球盘）时不做任何写入，保持 NULL——禁止用 0.0 冒充平手。
+    返回受影响行数。
+    """
+    if goal_line is None:
+        return 0
+    date = str(m.get("match_date") or "")[:10]
+    home_raw, away_raw = m.get("home_team", ""), m.get("away_team", "")
+    if not date or not home_raw or not away_raw:
+        return 0
+
+    h_norm = _normalize_full(home_raw)
+    a_norm = _normalize_full(away_raw)
+    conn = sqlite3.connect(str(DB_PATH), timeout=30)
+    cur = conn.cursor()
+    updated = 0
+    try:
+        rows = cur.execute(
+            "SELECT match_id, home_team, away_team FROM matches "
+            "WHERE match_date BETWEEN date(?,'-1 day') AND date(?,'+1 day')",
+            (date, date)).fetchall()
+        for mid, ht, at in rows:
+            hit = (ht == home_raw and at == away_raw)
+            if not hit and h_norm and a_norm:
+                hit = (_normalize_full(ht) == h_norm and _normalize_full(at) == a_norm)
+            if not hit:
+                continue
+            cur.execute(
+                "UPDATE matches SET handicap=?, handicap_source='sporttery', "
+                "updated_at=datetime('now','localtime') WHERE match_id=?",
+                (goal_line, mid))
+            updated += cur.rowcount
+
+        if not updated:
+            h_en, a_en = _to_en(home_raw), _to_en(away_raw)
+            if h_en and a_en:
+                cur.execute(
+                    "INSERT OR IGNORE INTO matches "
+                    "(match_id, home_team, away_team, match_date, match_type, league, "
+                    " handicap, handicap_source, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,'sporttery',datetime('now','localtime'),datetime('now','localtime'))",
+                    (f"{date}_{h_en}_{a_en}", h_en, a_en, date,
+                     f"{m.get('league', '')}{_season_of(date)}赛季", m.get("league", ""), goal_line))
+                updated += cur.rowcount
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        logger.error("matches.handicap 写入失败 mid_date=%s %s vs %s: %s",
+                     date, home_raw, away_raw, traceback.format_exc().splitlines()[-1])
+        return 0
+    finally:
+        conn.close()
+    return updated
+
+
 def run(date: str, leagues: set, dry_run: bool) -> None:
     logger.info("%s", "=" * 68)
     logger.info("竞彩网当日赛前赔率时序采集 | 日期=%s | 联赛=%s", date, sorted(leagues) or ["全部"])
@@ -293,20 +397,26 @@ def run(date: str, leagues: set, dry_run: bool) -> None:
                 continue
 
             m["timing"] = parse_bonus_response(bonus)
+            # 让球线：赔率详情优先，赛程接口兜底（两者都来自竞彩 HHAD goalLine）
+            gl = m["timing"].get("goal_line")
+            if gl is None:
+                gl = m.get("goal_line")
 
             if dry_run:
                 t = m["timing"]
-                logger.info("%s ✅ [dry] WDL:%d HCP:%d TTG:%d CRS:%d | mid=%s", tag,
+                logger.info("%s ✅ [dry] WDL:%d HCP:%d TTG:%d CRS:%d | goalLine=%s | mid=%s", tag,
                             len(t["wdl_timing"]), len(t["handicap_timing"]),
                             len(t["total_goals_timing"]), len(t["score_timing"]),
-                            build_match_id(m, date))
+                            gl, build_match_id(m, date))
                 continue
 
             stats = save_timing(m, date)
+            hcp_line_rows = save_handicap_line(m, gl)
             for k in total:
                 total[k] += stats[k]
-            logger.info("%s ✅ 新增 WDL:%d HCP:%d TTG:%d CRS:%d", tag,
-                        stats["wdl"], stats["hcp"], stats["ttg"], stats["score"])
+            logger.info("%s ✅ 新增 WDL:%d HCP:%d TTG:%d CRS:%d | matches.handicap=%s (%d 行)",
+                        tag, stats["wdl"], stats["hcp"], stats["ttg"], stats["score"],
+                        gl, hcp_line_rows)
             time.sleep(0.5)
         except Exception:
             logger.error("%s ❌ 异常跳过: %s", tag, traceback.format_exc().splitlines()[-1])

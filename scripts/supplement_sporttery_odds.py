@@ -179,8 +179,11 @@ def save_to_odds_db(m: dict, league: str) -> dict:
     # actual_wdl: 主胜→胜, 客胜→负, 平局→平（与 sporttery_collector 一致）
     wdl_map = {"主胜": "胜", "客胜": "负", "平局": "平"}
     actual_wdl = wdl_map.get(m.get("actual_wdl", ""), "")
-    handicap = float(m.get("handicap") or 0)
-    actual_handicap = compute_actual_handicap(handicap, m.get("actual_score", ""))
+    # C-20261219-004：goalLine 缺失时保持 None（原 float(... or 0) 会把「未开让球盘」
+    # 伪写成 0.0 平手，展示层随即渲成「平手」，属伪造盘口）
+    handicap = m.get("handicap")
+    handicap = float(handicap) if handicap is not None else None
+    actual_handicap = compute_actual_handicap(handicap, m.get("actual_score", "")) if handicap else ""
 
     timing = m.get("timing") or {}
     stats = {"match": 0, "wdl": 0, "hcp": 0, "ttg": 0, "score": 0}
@@ -204,9 +207,12 @@ def save_to_odds_db(m: dict, league: str) -> dict:
         stats["match"] += cur.rowcount
 
         # 1b. 复用既有记录时回填赛果（INSERT OR IGNORE 不会更新已存在行）
+        # C-20261219-004：handicap 用 COALESCE，避免本次未解析到 goalLine（None）时
+        # 把库内已有的正确让球线覆盖成 NULL。
         if existing_mid and actual_wdl:
             cur.execute("""
-                UPDATE matches SET handicap=?, handicap_source='sporttery', actual_wdl=?, actual_handicap=?,
+                UPDATE matches SET handicap=COALESCE(?, handicap), handicap_source='sporttery',
+                       actual_wdl=?, actual_handicap=?,
                        actual_score=?, actual_total_goals=?, updated_at=datetime('now')
                 WHERE match_id=?
             """, (handicap, actual_wdl, actual_handicap,
