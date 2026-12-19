@@ -877,6 +877,63 @@ def resolve_replay_anchor(match_date, report_path):
 # ============================================================
 # 竞彩网(Sporttery) 时序赔率组装
 # ============================================================
+def _sporttery_key_like_patterns(home_cn, away_cn):
+    """竞彩键 LIKE 模式：归一化值优先 → 原始中文名兜底（C-20261218-004）。
+
+    根因：`_normalize_team_for_wdl` 会把部分**写入侧正确写法**改写成另一种写法
+    （实测「云达不来梅」→「云达不莱梅」，而库内竞彩键 156/156 全用「来」），
+    只查归一化值必然 LIKE 失配 → `sporttery_mid=None` → 报告误报「无胜平负赔率」跳过。
+    故两套模式并查，不改 SSOT 映射（映射修正归 P2，见 C-013）。
+    """
+    pats = []
+    for h, a in ((_normalize_team_for_wdl(home_cn), _normalize_team_for_wdl(away_cn)),
+                 (home_cn, away_cn)):
+        if not h or not a:
+            continue
+        p = f"%_{h}_{a}"
+        if p not in pats:
+            pats.append(p)
+    return pats
+
+
+def _sporttery_candidate_keys(conn, table, home_cn, away_cn, match_date):
+    """候选竞彩键：LIKE 快路径 → 日期窗 + 归一化比对慢路径（C-20261218-004）。
+
+    快路径：归一化值 / 原始中文名双模式 LIKE（覆盖绝大多数场次，零额外开销）。
+    慢路径：500 侧写「云达不莱梅」而竞彩写入「云达不来梅」时，LIKE 两模式**都**失配
+            （归一化对「来」→「莱」，对「莱」不变，两侧永远对不上）→ 退化为
+            「日期窗扫键 + 两侧队名各自归一化后比对」，与库内写法解耦。
+    """
+    keys = []
+    for like in _sporttery_key_like_patterns(home_cn, away_cn):
+        for r in conn.execute(
+            f"SELECT DISTINCT match_id FROM {table} WHERE match_id LIKE ?", (like,)
+        ):
+            if r["match_id"] not in keys:
+                keys.append(r["match_id"])
+    if keys:
+        return keys
+
+    nh, na = _normalize_team_for_wdl(home_cn), _normalize_team_for_wdl(away_cn)
+    if not nh or not na:
+        return keys
+    base = datetime.strptime(match_date, "%Y-%m-%d")
+    lo = (base - timedelta(days=3)).strftime("%Y-%m-%d")
+    hi = (base + timedelta(days=3)).strftime("%Y-%m-%d") + "_~"
+    for r in conn.execute(
+        f"SELECT DISTINCT match_id FROM {table} WHERE match_id >= ? AND match_id <= ?",
+        (lo, hi),
+    ):
+        mid = r["match_id"]
+        parts = mid.split("_", 2)
+        if len(parts) < 3:
+            continue
+        if (_normalize_team_for_wdl(parts[1]) == nh
+                and _normalize_team_for_wdl(parts[2]) == na):
+            keys.append(mid)
+    return keys
+
+
 def find_sporttery_match_id(conn, home_cn, away_cn, match_date):
     """按中文队名 + 日期邻近(±3天) 定位竞彩网时序 match_id。
 
@@ -887,12 +944,9 @@ def find_sporttery_match_id(conn, home_cn, away_cn, match_date):
     sporttery_live_collector.normalize_team 写入口径一致，能跨表匹配
     500.com 全名 ↔ wdl_history 短名（如 纽卡斯尔联 ↔ 纽卡斯尔、托特纳姆热刺 ↔ 热刺）。
     """
-    home_cn = _normalize_team_for_wdl(home_cn)
-    away_cn = _normalize_team_for_wdl(away_cn)
-    like = f"%_{home_cn}_{away_cn}"
-    rows = conn.execute(
-        "SELECT DISTINCT match_id FROM wdl_history WHERE match_id LIKE ?", (like,)
-    ).fetchall()
+    # C-20261218-004：快路径 LIKE + 慢路径日期窗归一化比对（原实现只查归一化值会失配）
+    _keys = _sporttery_candidate_keys(conn, "wdl_history", home_cn, away_cn, match_date)
+    rows = [{"match_id": k} for k in _keys]
     if not rows:
         return None
     base = datetime.strptime(match_date, "%Y-%m-%d")
@@ -931,16 +985,11 @@ def find_any_sporttery_match_id(conn, home_cn, away_cn, match_date):
 
     归一化口径同 find_sporttery_match_id（C-20260918-052）：用 _normalize_team_for_wdl。
     """
-    home_cn = _normalize_team_for_wdl(home_cn)
-    away_cn = _normalize_team_for_wdl(away_cn)
-    like = f"%_{home_cn}_{away_cn}"
+    # C-20261218-004：与 find_sporttery_match_id 同口径（快路径 + 日期窗慢路径）
     base = datetime.strptime(match_date, "%Y-%m-%d")
     cands = set()
     for tbl in ("handicap_history", "total_goals_history", "score_history", "wdl_history"):
-        for r in conn.execute(
-            f"SELECT DISTINCT match_id FROM {tbl} WHERE match_id LIKE ?", (like,)
-        ):
-            cands.add(r["match_id"])
+        cands.update(_sporttery_candidate_keys(conn, tbl, home_cn, away_cn, match_date))
     # C-20261016-117: 与 find_sporttery_match_id 同口径——多候选键取四表记录总数
     # 最多者（同数取日期最近），避免跨零点分裂的稀疏错键遮蔽真实序列。
     best, best_score, best_diff = None, -1, 999
@@ -2397,6 +2446,20 @@ def render_report(m, odds_data, result, extra, report_path, conn=None, is_replay
     A("> 📐 **λ 口径（本节）**: **比分侧 λ**，总量 = `3.6×(1−p平)` 驱动，**不读总进球盘**；"
       "与 §五「总进球侧 λ」为两套独立口径，**不可互推**。")
     A("")
+    # C-20261219-001 (B): λ 总量体检——纯展示告警，零数值影响
+    # 依据 302 场只读回测：现行 λ 总量均值 3.809 vs 实际场均 3.013（高估 26%），
+    # 总量>4.5 的 19.2% 场次均值 5.312 vs 实际 3.707 → 比分/总进球结论失真。
+    try:
+        _tot_lambda = float(lambda_h) + float(lambda_a)
+        if _tot_lambda > 4.5:
+            A("> ⚠️ **λ 总量体检**: 总量 **{:.2f} 球**（主 {:.2f} + 客 {:.2f}），"
+              "显著高于五大联赛场均 2.7 → 本场比分/总进球结论**仅供参考**。"
+              "成因（wdl_scale × tg_scale 两次放大）见 "
+              "`reports/a_phase_lambda_total_calibration_20261219.md`。".format(
+                  _tot_lambda, float(lambda_h), float(lambda_a)))
+            A("")
+    except (TypeError, ValueError):
+        pass
     # P1-13: λ 主客差值告警展示
     if lambda_alert and lambda_alert.get("triggered"):
         A("> ⚠️ **λ 主客差值告警**: {}（阈值 {}，实测差值 {}）".format(
